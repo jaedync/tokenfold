@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException
 
 import app.config as config
 from . import db
-from .auth import require_dashboard_auth
+from .auth import require_api_key, require_dashboard_auth
 from .bg_cache import BackgroundCache
 from .cost_windows import compute_window_cost
 from .db import get_conn, write_txn
@@ -276,6 +276,30 @@ def _require_writable():
 async def get_enterprise_budget():
     conn = get_conn()
     return {"budget_usd": get_budget(conn)}
+
+
+@router.get("/api/enterprise-meter", dependencies=[Depends(require_api_key)])
+def get_enterprise_meter():
+    """The monthly billing meter for machine readers (the Pi footer).
+
+    The ingest key, not the read key: the fleet gives the read key to
+    personal machines, and work spend must not reach them. A
+    personal-locked instance holds no work meter and answers 404, as other
+    routes do for a locked-out scope. Plain def: the SQLite reads run in
+    the threadpool."""
+    if config.LOCKED_SCOPE == "personal":
+        raise HTTPException(status_code=404, detail="Not Found")
+    with db.read_conn(snapshot=True) as conn:
+        block = monthly_budget_block(conn)
+    if block is None:
+        return {"budget_usd": None}
+    return {
+        "budget_usd": block["budget_usd"],
+        "spent_usd": block["mtd_cost"],
+        "source": block["source"],
+        "month_end_epoch": block["month_end_epoch"],
+        "updated_epoch": block.get("meter_updated_epoch"),
+    }
 
 
 @router.post("/api/enterprise-budget",
