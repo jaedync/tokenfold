@@ -589,6 +589,20 @@ const text = (page, sel) => page.locator(sel).first().innerText();
       }
     });
 
+    await check('no limit window: Trajectory says why it has no chart, in both scopes', async () => {
+      const empty = (name, body) => (/^runway(-work)?$/.test(name) ? {...body, binding: null, windows: []} : null);
+      for (const scope of ['personal', 'enterprise']) {
+        const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900},
+          url: '/next?mock=1&scope=' + scope + '#runway', fixtureOverride: empty});
+        await page.waitForFunction(() => /No limit window/.test(document.querySelector('[data-panel="hero"]').textContent));
+        const chart = page.locator('[data-panel="chart"]');
+        await page.waitForFunction(() => document.querySelector('[data-panel="chart"] .p-state') !== null);
+        assert.match(await chart.locator('.p-state').innerText(), /no limit window/i, scope);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    });
+
     await check('cache busting: every module and asset loads from the versioned path', async () => {
       const {page, errors, context, requests} = await open(browser, {viewport: {width: 1440, height: 900}, url: '/next?mock=1&scope=personal'});
       await page.waitForSelector('.p-exchange .ex-v');
