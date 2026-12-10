@@ -112,6 +112,16 @@ class RuleTest(unittest.TestCase):
         # Non-zero reported cost from Pi is left untouched.
         self.assertIsNone(ppc.corrected_google_ai_ultra(
             "gemini-4-neon", 100_000, 10_000, 200_000, reported(inp=0.25, out=0.10)))
+        # Partial positive cost is also left untouched.
+        self.assertIsNone(ppc.corrected_google_ai_ultra(
+            "gemini-4-neon", 100_000, 10_000, 200_000,
+            {"input": 0.0, "output": None, "cache_read": 0.0, "cache_write": 0.001, "total": None}))
+        # Negative or None tokens clamp to 0 while positive tokens still price; path prefixes work.
+        neg = ppc.corrected_google_ai_ultra(
+            "~google/gemini-4-neon", -5, None, 1_000_000,
+            {"input": None, "output": None, "cache_read": None, "cache_write": None, "total": None})
+        self.assertIsNotNone(neg)
+        self.assertAlmostEqual(neg["total"], 0.15)
         # Unknown model or zero tokens stay untouched.
         self.assertIsNone(ppc.corrected_google_ai_ultra(
             "gemini-unknown", 100_000, 10_000, 0, reported()))

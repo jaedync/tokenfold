@@ -43,8 +43,9 @@ VERIFIED_RATES = {
     "Fable 5": (10.00, 50.00, 1.00),
 }
 # Google AI Ultra third-party pilot models: Pi's catalog prices every token at 0.
-# Priced at Gemini API list rates (input, output, cache read per MTok) so Tokenfold
-# tracks API-equivalent spend across machines while the pilot has no quota meter.
+# Priced at Gemini API list rates (input, output, cache read per MTok) from
+# @earendil-works/pi-ai providers/data/google.json (flat rates, no prompt tiers,
+# matching pi-extras lib/google-ai-ultra.ts).
 GOOGLE_AI_ULTRA_RATES = {
     "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
     "gemini-4-hydrogen": (1.50, 7.50, 0.075),
@@ -188,8 +189,13 @@ def recheck_all(conn) -> set:
     must be rebuilt), with the days that a new price era in pricing.py
     reprices. The caller owns the transaction."""
     row = conn.execute("SELECT value FROM meta WHERE key=?", (VERSION_KEY,)).fetchone()
-    if row is not None and row[0] == VERSION:
+    prev_version = row[0] if row is not None else None
+    if prev_version == VERSION:
         return set()
+    # One-time re-roll of Google AI Ultra days when upgrading from pre-v4 so
+    # daily_summary replaces "Google Ai Ultra" with "Google AI Ultra" even for
+    # zero-token rows, without running a second table scan.
+    rename_ultra = prev_version in (None, "0", "1", "2", "3")
     columns = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
     if not columns.issuperset(_NEEDED):
         return set()  # a legacy table from before token capture holds no Pi rows
@@ -207,11 +213,12 @@ def recheck_all(conn) -> set:
             if target != current or target_raw != raw_json:
                 updates.append(tuple(target[k] for k in COMPONENTS) + (target_raw, r[0]))
                 days.add(r[2])
+            elif rename_ultra and (r[13] or "").lower() == "google-ai-ultra":
+                days.add(r[2])
         if updates:
             conn.executemany(_UPDATE, updates)
         last = rows[-1][0]
     days |= _era_days(conn)
-    days |= _google_ai_ultra_days(conn)
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (VERSION_KEY, VERSION))
     return {d for d in days if d}
 
@@ -223,11 +230,3 @@ def _era_days(conn) -> set:
     return {r[0] for r in conn.execute(
         "SELECT DISTINCT day FROM events WHERE type='assistant' "
         "AND model LIKE 'claude-sonnet-5-5%' AND ts_epoch < ?", (SONNET55_CR_CUT_UTC,))}
-
-
-def _google_ai_ultra_days(conn) -> set:
-    """Days with Pi Google AI Ultra requests, so daily_summary picks up the
-    normalized provider display name alongside any newly priced rows."""
-    return {r[0] for r in conn.execute(
-        "SELECT DISTINCT day FROM events WHERE source_client='pi-agent' "
-        "AND LOWER(provider)='google-ai-ultra' AND type='assistant'")}
