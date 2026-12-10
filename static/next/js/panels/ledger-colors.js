@@ -66,7 +66,7 @@ export function modelColors(costs) {
   return { order, color: (m) => map.get(m) || fallback };
 }
 
-const GROUP_ORDER = ['Anthropic', 'OpenAI', 'OpenCode Go', 'OpenCode Zen', 'Antigravity', 'Other'];
+const GROUP_ORDER = ['Anthropic', 'OpenAI', 'OpenCode Go', 'OpenCode Zen', 'Google AI Ultra', 'Antigravity', 'Other'];
 const ANTHROPIC = new Set(['opus', 'fable', 'sonnet', 'haiku']);
 
 // Provider group for the legend, from the server's provider name.
@@ -74,6 +74,7 @@ export function providerGroup(model, providers) {
   const raw = String((providers && providers[model]) || '').toLowerCase();
   if (raw) {
     if (raw === 'anthropic') return 'Anthropic';
+    if (raw === 'google-ai-ultra' || raw === 'google ai ultra') return 'Google AI Ultra';
     if (raw === 'antigravity') return 'Antigravity';
     if (raw.includes('openai') || raw.includes('codex')) return 'OpenAI';
     if (raw.includes('opencode')) return raw.includes('zen') ? 'OpenCode Zen' : 'OpenCode Go';
@@ -88,4 +89,4 @@ export function providerGroup(model, providers) {
 export const groupRank = (g) => { const i = GROUP_ORDER.indexOf(g); return i < 0 ? GROUP_ORDER.length : i; };
 
 // Group bar colours: one per provider group.
-export const GROUP_COLOR = { Anthropic: '#1d4f91', OpenAI: INK, 'OpenCode Go': '#2e7d5b', 'OpenCode Zen': '#93c4a8', Other: '#9a9385' };
+export const GROUP_COLOR = { Anthropic: '#1d4f91', OpenAI: INK, 'OpenCode Go': '#2e7d5b', 'OpenCode Zen': '#93c4a8', 'Google AI Ultra': '#b25878', Other: '#9a9385' };

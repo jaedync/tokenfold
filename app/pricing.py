@@ -173,6 +173,7 @@ _PROVIDER_DISPLAY = {
     "anthropic": "Anthropic",
     "antigravity": ANTIGRAVITY_DISPLAY,
     "google": "Google",
+    "google-ai-ultra": "Google AI Ultra",
     "huggingface": "Hugging Face",
     "openai": "OpenAI",
     "openai-codex": "OpenAI Codex",

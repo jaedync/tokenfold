@@ -42,9 +42,18 @@ VERIFIED_RATES = {
     "Fable 5.1": (10.00, 50.00, 0.25),
     "Fable 5": (10.00, 50.00, 1.00),
 }
-# Bump when VERIFIED_RATES or the rule changes: the next start re-checks
-# every Pi Anthropic row.
-VERSION = "3"  # 2: Sonnet 5.5 cache-read era; 3: Fable 5.2
+# Google AI Ultra third-party pilot models: Pi's catalog prices every token at 0.
+# Priced at Gemini API list rates (input, output, cache read per MTok) so Tokenfold
+# tracks API-equivalent spend across machines while the pilot has no quota meter.
+GOOGLE_AI_ULTRA_RATES = {
+    "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
+    "gemini-4-hydrogen": (1.50, 7.50, 0.075),
+    "gemini-4-neon": (3.00, 15.00, 0.15),
+    "gemini-4-carbon": (4.00, 20.00, 0.20),
+}
+# Bump when VERIFIED_RATES, GOOGLE_AI_ULTRA_RATES, or the rule changes: the
+# next start re-checks Pi rows for those providers.
+VERSION = "4"  # 2: Sonnet 5.5 cache-read era; 3: Fable 5.2; 4: Google AI Ultra
 VERSION_KEY = "pi_price_check_version"
 OUTPUT_TOL = 0.02     # output within 2% of list: the standard tier
 REL_TOL = 0.01        # a component off by more than 1% ...
@@ -99,13 +108,56 @@ def corrected(model: Optional[str], ts: Optional[float], inp: int, out: int, cr:
     return new
 
 
+def _google_ai_ultra_rates(model: Optional[str]) -> Optional[tuple]:
+    if not model:
+        return None
+    leaf = model.lstrip("~").rsplit("/", 1)[-1].lower()
+    return GOOGLE_AI_ULTRA_RATES.get(leaf)
+
+
+def corrected_google_ai_ultra(model: Optional[str], inp: Optional[int],
+                              out: Optional[int], cr: Optional[int],
+                              reported: dict) -> Optional[dict]:
+    """List-price components for a zero-cost Pi Google AI Ultra row, or None."""
+    rates = _google_ai_ultra_rates(model)
+    if rates is None:
+        return None
+    # Leave rows alone once Pi itself reports a positive cost.
+    if any(v is not None and v > 0 for v in reported.values()):
+        return None
+    t_in, t_out, t_cr = max(0, inp or 0), max(0, out or 0), max(0, cr or 0)
+    if t_in == 0 and t_out == 0 and t_cr == 0:
+        return None
+    rate_in, rate_out, rate_cr = rates
+    c_in = t_in * rate_in / 1e6
+    c_out = t_out * rate_out / 1e6
+    c_cr = t_cr * rate_cr / 1e6
+    return {
+        "input": c_in,
+        "output": c_out,
+        "cache_read": c_cr,
+        "cache_write": 0.0,
+        "total": c_in + c_out + c_cr,
+    }
+
+
+def _correct_provider(provider: Optional[str], model: Optional[str], ts: Optional[float],
+                      inp: Optional[int], out: Optional[int], cr: Optional[int],
+                      reported: dict) -> Optional[dict]:
+    prov = (provider or "").lower()
+    if prov == "anthropic":
+        return corrected(model, ts, inp, out, cr, reported)
+    if prov == "google-ai-ultra":
+        return corrected_google_ai_ultra(model, inp, out, cr, reported)
+    return None
+
+
 def apply_to_row(row: dict) -> None:
     """Ingest: correct a new Pi row in place and keep the original values."""
-    if (row.get("provider") or "").lower() != "anthropic":
-        return
     reported = {k: row.get(f"reported_cost_{k}") for k in COMPONENTS}
-    new = corrected(row.get("model"), row.get("ts_epoch"), row.get("input_tokens"),
-                    row.get("output_tokens"), row.get("cache_read_tokens"), reported)
+    new = _correct_provider(row.get("provider"), row.get("model"), row.get("ts_epoch"),
+                            row.get("input_tokens"), row.get("output_tokens"),
+                            row.get("cache_read_tokens"), reported)
     if new is None:
         return
     row["reported_cost_pi_raw"] = json.dumps(reported)
@@ -116,8 +168,10 @@ def apply_to_row(row: dict) -> None:
 _SELECT = (
     "SELECT rowid, model, day, input_tokens, output_tokens, cache_read_tokens, "
     "reported_cost_input, reported_cost_output, reported_cost_cache_read, "
-    "reported_cost_cache_write, reported_cost_total, reported_cost_pi_raw, ts_epoch "
-    "FROM events WHERE source_client='pi-agent' AND LOWER(provider)='anthropic' "
+    "reported_cost_cache_write, reported_cost_total, reported_cost_pi_raw, ts_epoch, "
+    "provider "
+    "FROM events WHERE source_client='pi-agent' "
+    "AND LOWER(provider) IN ('anthropic', 'google-ai-ultra') "
     "AND type='assistant' AND rowid > ? ORDER BY rowid LIMIT ?")
 _NEEDED = ("model", "day", "ts_epoch", "input_tokens", "output_tokens", "cache_read_tokens",
            "source_client", "provider", "type", "reported_cost_pi_raw",
@@ -147,7 +201,7 @@ def recheck_all(conn) -> set:
             current = dict(zip(COMPONENTS, r[6:11]))
             raw_json = r[11]
             original = json.loads(raw_json) if raw_json else current
-            new = corrected(r[1], r[12], r[3], r[4], r[5], original)
+            new = _correct_provider(r[13], r[1], r[12], r[3], r[4], r[5], original)
             target = new if new is not None else original
             target_raw = json.dumps(original) if new is not None else None
             if target != current or target_raw != raw_json:
@@ -157,6 +211,7 @@ def recheck_all(conn) -> set:
             conn.executemany(_UPDATE, updates)
         last = rows[-1][0]
     days |= _era_days(conn)
+    days |= _google_ai_ultra_days(conn)
     conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (VERSION_KEY, VERSION))
     return {d for d in days if d}
 
@@ -168,3 +223,11 @@ def _era_days(conn) -> set:
     return {r[0] for r in conn.execute(
         "SELECT DISTINCT day FROM events WHERE type='assistant' "
         "AND model LIKE 'claude-sonnet-5-5%' AND ts_epoch < ?", (SONNET55_CR_CUT_UTC,))}
+
+
+def _google_ai_ultra_days(conn) -> set:
+    """Days with Pi Google AI Ultra requests, so daily_summary picks up the
+    normalized provider display name alongside any newly priced rows."""
+    return {r[0] for r in conn.execute(
+        "SELECT DISTINCT day FROM events WHERE source_client='pi-agent' "
+        "AND LOWER(provider)='google-ai-ultra' AND type='assistant'")}
