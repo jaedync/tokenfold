@@ -116,7 +116,7 @@ export default {
       if (line) { patch(body); return; }
       const windows = (dataOf(feed).windows || []).filter((w) => w && typeof w.start === 'number');
       if (!windows.length) {
-        patch(body, stateLine('No window has ended yet.', 'Cards appear after the first window resets.'));
+        patch(body, stateLine('No Claude window has ended yet.', 'Cards appear after the first Claude window resets.'));
         return;
       }
       const newest = windows.slice().sort((a, b) => b.start - a.start);

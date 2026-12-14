@@ -4,8 +4,8 @@
 import { h } from '../dom.js';
 import * as f from '../format.js';
 import { svg, swatch, money } from './ledger-kit.js';
+import { themeColors } from '../palette.js';
 
-const INK = '#161616', MUTED = '#5d5950', PAPER = '#f3eee3';
 const RH = 9, TOP = 38, MAX_ROWS = 16, TREE_FEW = 8;
 
 // Drawn at once, at `width` (the drawer's gantt width now, 0 before it
@@ -32,23 +32,24 @@ function draw(box, s, promptTimes, c, live, W) {
     return { r, k };
   });
   const H = TOP + Math.max(1, rows.length) * RH + 30;
+  const tc = themeColors();
   const col = c.color(s.model);
   const g = [
     svg('text', { x: 2, y: 9, class: 'gt-k', text: `ORCHESTRATOR · ${String(s.model).toUpperCase()}` }),
-    svg('rect', { x: 2, y: 16, width: W - 4, height: 14, fill: col.fill, stroke: INK, 'stroke-width': 1.5 }),
+    svg('rect', { x: 2, y: 16, width: W - 4, height: 14, fill: col.fill, stroke: tc.ruleInk, 'stroke-width': 1.5 }),
   ];
   // Your prompts, as ticks on the orchestrator bar.
   for (const t of promptTimes || []) {
-    g.push(svg('rect', { x: x(t) - 1, y: 13, width: 2.5, height: 20, fill: col.text === '#ffffff' ? PAPER : INK, stroke: INK, 'stroke-width': 0.5 }));
+    g.push(svg('rect', { x: x(t) - 1, y: 13, width: 2.5, height: 20, fill: col.text === '#ffffff' ? '#ffffff' : '#161616', stroke: tc.ruleInk, 'stroke-width': 0.5 }));
   }
   for (const { r, k } of placed) {
     const a = x(r.start), b = Math.max(a + 2, x(r.end));
-    g.push(svg('rect', { x: a, y: TOP + k * RH, width: b - a, height: RH - 3, fill: c.color(r.model).fill, stroke: b - a > 4 ? INK : null, 'stroke-width': 0.8 },
+    g.push(svg('rect', { x: a, y: TOP + k * RH, width: b - a, height: RH - 3, fill: c.color(r.model).fill, stroke: b - a > 4 ? tc.ruleInk : null, 'stroke-width': 0.8 },
       svg('title', { text: `${r.label || r.model} · ${r.model} · ${money(r.cost)}` })));
   }
   if (!runs.length) g.push(svg('text', { x: 2, y: TOP + 8, class: 'gt-note', text: 'This session ran alone.' }));
   const yb = H - 12;
-  g.push(svg('line', { x1: 0, x2: W, y1: yb - 10, y2: yb - 10, stroke: INK, 'stroke-width': 2 }));
+  g.push(svg('line', { x1: 0, x2: W, y1: yb - 10, y2: yb - 10, stroke: tc.ruleInk, 'stroke-width': 2 }));
   g.push(svg('text', { x: 2, y: yb + 4, class: 'gt-t', text: f.when(t0, t1) }));
   g.push(svg('text', { x: W - 2, y: yb + 4, 'text-anchor': 'end', class: 'gt-t', text: live ? 'now' : f.when(t1, t0) }));
   if (W > 400) g.push(svg('text', { x: W / 2, y: yb + 4, 'text-anchor': 'middle', class: 'gt-note', text: promptTimes ? 'ticks: your prompts · rows: subagents side by side' : 'rows: subagents side by side' }));

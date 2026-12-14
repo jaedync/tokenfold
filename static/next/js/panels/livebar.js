@@ -1,10 +1,10 @@
 // Live bar (sticky, every view): burn now, the waiting queue, working sessions,
 // subagents, machines online, data age and the clock. Narrow screens drop the
 // low-priority cells first (css), so the data age and the clock stay in view. It also drives the
-// masthead mark, a two-column gauge of the binding and Claude 5-hour windows.
+// masthead mark, a two-column gauge of the binding window and active short window.
 import { h, patch, setText, setAttr } from '../dom.js';
 import * as f from '../format.js';
-import { bindingWindow, claudeShortWindow, dataOf, nowFrom } from '../select.js';
+import { bindingWindow, shortWindowFor, dataOf, nowFrom } from '../select.js';
 import { windowTag } from '../palette.js';
 import { feedStatus } from '../panel.js';
 
@@ -74,12 +74,12 @@ export default {
       setText(machines, live ? `${f.int(live.machines_online)} / ${f.int(live.machines_total)} online` : f.DASH);
       if (!live) setText(dataAge, status === 'unavailable' ? 'feed down' : f.DASH);
       tickClock();
-      const short = claudeShortWindow(dataOf(s.runway));
+      const short = shortWindowFor(dataOf(s.runway), bind);
       setMark(markBind, bind, bind && bind.kind === 'month' ? 'month' : windowTag(bind) || 'limit');
-      setMark(markShort, short, '5h');
+      setMark(markShort, short, short ? windowTag(short) : '5h');
       if (mark) {
         mark.title = `Red column: ${bind ? `${bind.label}, ${f.pct(bind.pct)} used` : 'no binding window'}. `
-          + `Blue column: ${short ? `${short.label}, ${f.pct(short.pct)} used` : 'no 5-hour window'}.`;
+          + `Blue column: ${short ? `${short.label}, ${f.pct(short.pct)} used` : 'no short window'}.`;
       }
     }
 

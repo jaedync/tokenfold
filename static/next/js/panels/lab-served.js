@@ -113,7 +113,7 @@ export default {
     el.setAttribute('aria-labelledby', head.id);
     const days = segmented('Period', SERVED_DAYS, ctx.store.get().labServedDays || '30', (v) => ctx.store.set('labServedDays', v));
     head.el.append(days.el);
-    const lead = h('p', { class: 'panel-sub hl-lead' }, 'Each thinking block carries a signed header that names the model that wrote it. This check counts the blocks in each time cell and shows when a different model answered, or when the header hides the model id.');
+    const lead = h('p', { class: 'panel-sub hl-lead' }, 'Each Anthropic thinking block carries a signed header that names the model that wrote it. This check counts the blocks in each time cell and shows when a different model answered, or when the header hides the model id.');
     const state = h('div');
     const body = h('div', { class: 'sv-body' });
     el.append(head.el, lead, state, body);

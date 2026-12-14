@@ -801,6 +801,13 @@ button { -webkit-appearance: none; appearance: none; font: inherit; }
   background: var(--red);
   border: 2px solid var(--black);
 }
+.usage-limit-provider[data-provider="claude"] .usage-limit-provider-mark { background: #1d4f91; }
+.usage-limit-provider[data-provider="codex"] .usage-limit-provider-mark { background: #161616; }
+.usage-limit-provider[data-provider="opencode-go"] .usage-limit-provider-mark { background: #267352; }
+.usage-limit-provider[data-provider="opencode-zen"] .usage-limit-provider-mark { background: #5e997e; }
+.usage-limit-provider[data-provider="google-ai-ultra"] .usage-limit-provider-mark { background: #b5386d; }
+.usage-limit-provider[data-provider="antigravity-gemini"] .usage-limit-provider-mark { background: #0e7c86; }
+.usage-limit-provider[data-provider="antigravity-claude-gpt"] .usage-limit-provider-mark { background: #4c9ea8; }
 
 .usage-limit-provider-name {
   font-family: var(--font-display);
@@ -3593,21 +3600,61 @@ function colorFromPalette(name,explicitMap,palette){return explicitMap[name]||pa
    Haiku = yellows. Every CURRENT model needs an explicit entry — unlisted
    names fall through to a hash over BAUHAUS_PALETTE, and 'Sonnet 5'
    hashed to Sonnet 4.6's exact blue (ambiguous stacked charts). */
+const MODEL_FALLBACK_PALETTE = ['#3b6e8c','#a84a28','#4e7a48','#8c3b68','#2c7a7b','#6b5299','#b07c1f','#5b6d82'];
 const MODEL_COLORS = {
-  'Fable 5':    '#0f6b5c',
-  'Opus 4.8':   '#b8231a',
-  'Opus 4.7':   '#e08a1e',
-  'Opus 4.6':   '#e63329',
-  'Opus 4.5':   '#1a1a1a',
-  'Sonnet 5':   '#4f83bd',
-  'Sonnet 4.6': '#1a4b8c',
-  'Sonnet 4.5': '#8b8680',
-  'Haiku 4.5':  '#f5c518',
+  'Opus 5.5':   '#1d4f91',
+  'Opus 4.8':   '#3268a8',
+  'Opus 4.7':   '#5485bf',
+  'Opus 4.6':   '#77a2d4',
+  'Opus 4.5':   '#113059',
+  'Fable 5.2':  '#d2342a',
+  'Fable 5.1':  '#e05b52',
+  'Fable 5':    '#b3261e',
+  'Sonnet 5.5': '#f2c230',
+  'Sonnet 5':   '#e0ad1c',
+  'Sonnet 4.6': '#c99714',
+  'Sonnet 4.5': '#a67b14',
   'Sonnet 4':   '#7d5ba6',
-  'Haiku 3.5':  '#d8d4cc',
-  'Sonnet 3.5': '#6b6860',
+  'Haiku 5.5':  '#f7e3a1',
+  'Haiku 4.5':  '#e8cf7a',
+  'Haiku 3.5':  '#d4ba62',
+  'Sonnet 3.5': '#8c6d1f',
+  'GPT-6.3 Astra': '#161616',
+  'GPT-6.2 Sol':   '#363b42',
+  'GPT-6 Luna':    '#535a66',
+  'o3':            '#2a3441',
+  'o4-mini':       '#475569',
+  'Gemini 4 Neon':          '#b5386d',
+  'Gemini 4 Hydrogen':      '#c95c8a',
+  'Gemini 4 Carbon':        '#8f2654',
+  'Gemini 3.5 Flash Lite':  '#d982a6',
+  'DeepSeek V4.1 Flash':    '#267352',
+  'GLM-5.3':                '#6ea88c',
+  'Qwen3.8-Flash-Next':     '#6c449e',
+  'Qwen4-35B-A3B':          '#8a64ba',
+  'Inkling-2-Mini':         '#c86222',
 };
-function mColor(name){ return colorFromPalette(name,MODEL_COLORS,BAUHAUS_PALETTE); }
+function mColor(name){
+  var raw = String(name || '');
+  if(MODEL_COLORS[raw]) return MODEL_COLORS[raw];
+  var sep = raw.indexOf(' / ');
+  var prov = sep > 0 ? raw.slice(0, sep).toLowerCase() : '';
+  var base = sep > 0 ? raw.slice(sep + 3) : raw;
+  var low = base.toLowerCase();
+  if(prov.indexOf('antigravity') === 0) return low.indexOf('gemini') >= 0 ? '#0e7c86' : '#4c9ea8';
+  if(MODEL_COLORS[base]) return MODEL_COLORS[base];
+  if(low.indexOf('opus') >= 0) return '#1d4f91';
+  if(low.indexOf('fable') >= 0) return '#d2342a';
+  if(low.indexOf('sonnet') >= 0) return '#f2c230';
+  if(low.indexOf('haiku') >= 0) return '#f7e3a1';
+  if(low.indexOf('deepseek') >= 0) return '#267352';
+  if(low.indexOf('glm') >= 0) return '#6ea88c';
+  if(low.indexOf('gemini') >= 0) return '#b5386d';
+  if(low.indexOf('qwen') >= 0) return '#6c449e';
+  if(low.indexOf('inkling') >= 0) return '#c86222';
+  if(/(?:gpt|codex|chatgpt|\bo[134](?:\b|-)|\b(?:astra|luna|sol)\b)/.test(low)) return '#161616';
+  return colorFromPalette(raw, MODEL_COLORS, MODEL_FALLBACK_PALETTE);
+}
 function buildMachineColors(names){
   const sorted=[...new Set(names)].sort();
   const map={},used=new Set();
@@ -5952,8 +5999,15 @@ function initRateLimits(){
     var memory = view.memory || { providers: {} };
     var nowSeconds = Date.now() / 1000, nowMs = Date.now();
     var names = { 'codex': 'Codex', 'opencode-go': 'OpenCode Go', 'opencode-zen': 'OpenCode Zen',
+      'google-ai-ultra': 'Google AI Ultra',
       'antigravity-gemini': 'Antigravity Gemini', 'antigravity-claude-gpt': 'Antigravity Claude/GPT' };
     var order = Object.keys(names);
+    Object.keys(providers || {}).sort().forEach(function(k) {
+      if (order.indexOf(k) < 0) {
+        order.push(k);
+        names[k] = k.replace(/[_-]+/g, ' ').replace(/\b[a-z]/g, function(ch) { return ch.toUpperCase(); });
+      }
+    });
     var html = '';
     for(var pi = 0; pi < order.length; pi++) {
       var key = order[pi], provider = providers[key];

@@ -3,6 +3,7 @@
 import { h, patch, setText, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { derive, matched, sessionName, nameShowsProject, clientName, projectLabel } from './ledger-model.js';
+import { onThemeChange } from '../palette.js';
 import { colorsFor, swatch, money, plural, openSession, keepFocus, ledgerWait, ledgerStatus } from './ledger-kit.js';
 
 const FEW = 8, MANY = 24;
@@ -54,6 +55,7 @@ export default {
       more.hidden = all.length <= FEW;
       setText(more, many ? 'Show fewer' : `Show ${Math.min(MANY, all.length) - FEW} more`);
     }
-    return { update() { render(false); } };
+    const unsubTheme = onThemeChange(() => render(true));
+    return { update() { render(false); }, destroy() { unsubTheme(); } };
   },
 };

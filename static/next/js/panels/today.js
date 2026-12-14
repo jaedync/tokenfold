@@ -65,13 +65,17 @@ export default {
         h('span', null, h('i', { style: { background: 'var(--yellow)', 'box-shadow': '0 0 0 1px var(--ink)' } }), 'typical by now (median, 28 days)'),
         f.missing(t.typical_day_usd) ? null : h('span', null, h('i', { style: { 'border-left': '2px dashed var(--ink)', width: '0' } }), `typical full day ${f.usd(t.typical_day_usd, { cents: false })}`));
 
-      const models = (t.by_model || []).map((m) => ({ ...m, family: m.family || familyOf(m.model) }))
+      const models = (t.by_model || []).map((m) => ({
+        ...m,
+        family: m.family && m.family !== 'unknown' && m.family !== 'other' ? m.family : familyOf(m.model, m.provider),
+      }))
         .filter((m) => m.usd > 0).sort((a, b) => rank(a.family) - rank(b.family) || b.usd - a.usd);
       const total = models.reduce((a, m) => a + m.usd, 0) || 1;
-      patch(mix, models.map((m) => h('span', { 'data-key': m.model, style: { flex: `${m.usd} 1 0`, background: familyColor(m.family) }, title: `${m.model} ${f.usd(m.usd)}` })));
+      const mKey = (m) => `${m.provider || ''}:${m.model}`;
+      patch(mix, models.map((m) => h('span', { 'data-key': mKey(m), style: { flex: `${m.usd} 1 0`, background: familyColor(m.family, m.model, m.provider) }, title: `${m.model} ${f.usd(m.usd)}` })));
       mix.setAttribute('aria-label', `Model mix: ${models.map((m) => `${m.model} ${Math.round(m.usd / total * 100)} percent`).join(', ') || 'no spend yet'}`);
-      patch(mixLegend, models.map((m) => h('li', { 'data-key': m.model },
-        h('span', { class: 'swatch', style: { background: familyColor(m.family) } }),
+      patch(mixLegend, models.map((m) => h('li', { 'data-key': mKey(m) },
+        h('span', { class: 'swatch', style: { background: familyColor(m.family, m.model, m.provider) } }),
         h('span', { class: 'ml-n', title: m.model }, m.model), h('span', { class: 'ml-v' }, f.usd(m.usd, { cents: false })),
         h('span', { class: 'ml-p' }, `${Math.round(m.usd / total * 100)}%`))));
 

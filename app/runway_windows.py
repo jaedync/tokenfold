@@ -9,14 +9,14 @@ import math
 from datetime import datetime, timezone
 
 from .limit_windows import _iso_to_epoch
-from .provider_usage import ANTIGRAVITY_PROVIDERS
+from .providers import QUOTA_PROVIDER_LABELS
 from .quota_freshness import QUOTA_STALE_AFTER_S
 from .runway_rules import kind_for, usd_left, usd_per_point
 from .usage_pace import FIVE_HOUR_S, WEEK_S
 
 PACE_KEYS = ("pace_state", "expected_pct", "projected_pct",
              "reaches_100_epoch", "elapsed_fraction")
-PROVIDER_LABELS = {"codex": "Codex", "opencode-go": "OpenCode Go", **ANTIGRAVITY_PROVIDERS}
+PROVIDER_LABELS = dict(QUOTA_PROVIDER_LABELS)
 CLAUDE_LABELS = {"seven_day": "7-day", "five_hour": "5-hour"}
 # monthly_budget speaks under/on/over; the runway speaks usage_pace's words.
 MONTH_PACE = {"under": "below", "on": "on", "over": "above"}
@@ -107,8 +107,9 @@ def claude_windows(oauth, now):
 def provider_windows(providers, now):
     """Subscription provider windows with nominal bounds (reset - length)."""
     out = []
+    source = providers or {}
     for provider, label in PROVIDER_LABELS.items():
-        block = (providers or {}).get(provider) or {}
+        block = source.get(provider) or {}
         observed = block.get("updated_at_epoch")
         for w in block.get("windows") or []:
             resets_at = _iso_to_epoch(w.get("resets_at"))

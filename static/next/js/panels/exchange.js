@@ -3,8 +3,8 @@
 // window and how much cache reads weigh. All values are the server's fit.
 import { h, patch, approx, panelHead } from '../dom.js';
 import * as f from '../format.js';
-import { dataOf, nowFrom } from '../select.js';
-import { familyColor, FAMILY_NAME } from '../palette.js';
+import { allWindows, dataOf, nowFrom } from '../select.js';
+import { familyColor, FAMILY_NAME, providerColor } from '../palette.js';
 import { feedLine, staleNote } from '../panel.js';
 
 const CAUSE = { granted_reset: 'granted reset', rate_change: 'rate change' };
@@ -32,7 +32,7 @@ function sizeBlock(d) {
   const steps = (d.steps || []).filter((s) => s.bucket === 'seven_day').slice().sort((a, b) => b.at - a.at).slice(0, 3);
   const q = d.fit_quality || {};
   return h('div', { class: 'ex-block' },
-    h('div', { class: 'kicker' }, 'Limit size now'),
+    h('div', { class: 'kicker' }, 'Claude limit size now'),
     h('div', { class: 'ex-big' }, h('span', { class: 'ex-v' }, seven && !f.missing(seven.value) ? [approx(), f.usd(seven.value * 100, { cents: false })] : f.DASH),
       h('span', { class: 'ex-unit' }, 'per 7-day window')),
     h('p', { class: 'ex-text' },
@@ -111,6 +111,27 @@ function cacheBlock(d) {
       : 'Not enough data to weigh cache reads.'));
 }
 
+function planCapacities(runway) {
+  return allWindows(runway).filter((w) => w.provider !== 'claude'
+    && (!f.missing(w.implied_window_usd) || !f.missing(w.usd_per_point)));
+}
+
+function plansBlock(windows) {
+  if (!windows.length) return null;
+  return h('div', { class: 'ex-block ex-plans-block', 'data-key': 'other-plans' },
+    h('div', { class: 'kicker' }, 'Other subscription window sizes'),
+    h('ul', { class: 'ex-plans', 'aria-label': 'Implied API-equivalent capacity of other subscription windows' },
+      windows.map((w) => {
+        const cap = !f.missing(w.implied_window_usd) ? w.implied_window_usd : w.usd_per_point * 100;
+        const perPt = !f.missing(w.usd_per_point) ? w.usd_per_point : cap / 100;
+        return h('li', { 'data-key': w.id },
+          h('span', { class: 'swatch', style: { background: providerColor(w.provider) } }),
+          h('span', { class: 'ep-name', title: w.label }, w.label),
+          h('span', { class: 'ep-cap' }, approx(), f.usd(cap, { cents: false })),
+          h('span', { class: 'ep-meta' }, `${f.usd(perPt, { cents: true })} per point · ${f.pct(w.pct)} used`));
+      })));
+}
+
 // Server notes arrive as lower-case fragments; print them as a sentence.
 const sentence = (t) => { const v = String(t).trim(); return v ? `${v[0].toUpperCase()}${v.slice(1)}${/[.!?]$/.test(v) ? '' : '.'}` : v; };
 
@@ -126,26 +147,29 @@ export default {
     const body = h('div', { class: 'ex-body' });
     el.append(head.el, state, body);
 
-    let seen = null, seenMinute = null, seenScope = null;
+    let seen = null, seenMinute = null, seenScope = null, seenPlans = '';
     function update(s) {
-      // Only the personal subscription has limit points: no rate can exist for work.
+      // Only personal subscriptions have limit points: no rate can exist for work.
       el.hidden = s.scope === 'enterprise';
       if (el.hidden) return;
       const now = nowFrom(s);
-      // Redraw only for new data or a new minute: a 5 s poll elsewhere must not reset hover titles.
-      if (s.limitRate === seen && Math.floor(now / 60) === seenMinute && s.scope === seenScope) return;
-      seen = s.limitRate; seenMinute = Math.floor(now / 60); seenScope = s.scope;
+      const otherWins = planCapacities(dataOf(s.runway));
+      const plansSig = otherWins.map((w) => `${w.id}:${Math.round((w.implied_window_usd ?? (w.usd_per_point * 100)) || 0)}:${Math.round(w.pct || 0)}`).join('|');
+      // Redraw only for new data, changed plan capacities, or a new minute.
+      if (s.limitRate === seen && plansSig === seenPlans && Math.floor(now / 60) === seenMinute && s.scope === seenScope) return;
+      seen = s.limitRate; seenPlans = plansSig; seenMinute = Math.floor(now / 60); seenScope = s.scope;
       const d = dataOf(s.limitRate);
       const line = feedLine(s.limitRate, 'the exchange rate');
       const q = d && d.fit_quality ? d.fit_quality : {};
+      const otherBlock = plansBlock(otherWins);
       if (line || (q.status && q.status !== 'ok' && q.status !== 'stale')) {
         patch(state, line || h('div', { class: 'p-state' },
-          q.status === 'computing' ? 'The fit is in progress.' : 'No exchange rate for this scope.', q.note ? h('small', null, sentence(q.note)) : null));
-        patch(body);
+          q.status === 'computing' ? 'The Claude fit is in progress.' : 'No Claude exchange rate for this scope.', q.note ? h('small', null, sentence(q.note)) : null));
+        patch(body, otherBlock);
         return;
       }
       patch(state, staleNote(s.limitRate, now), q.status === 'stale' ? h('span', { class: 'age' }, q.note || 'The fit is old.') : null);
-      patch(body, sizeBlock(d), familyBlock(d), peakBlock(d, now), cacheBlock(d));
+      patch(body, sizeBlock(d), familyBlock(d), peakBlock(d, now), cacheBlock(d), otherBlock);
     }
 
     return { update };

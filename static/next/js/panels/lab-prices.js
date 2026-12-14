@@ -6,7 +6,7 @@ import * as f from '../format.js';
 import { dataOf, nowFrom } from '../select.js';
 import { changed } from './history-common.js';
 import { feedLine, staleNote, stateLine } from '../panel.js';
-import { familyColor, familyOf, FAMILY_ORDER } from '../palette.js';
+import { familyOf, FAMILY_ORDER, modelColor } from '../palette.js';
 
 // [key, long header, short header for a narrow panel]
 const COLS = [['input', 'Input', 'In'], ['output', 'Output', 'Out'], ['cache_write', 'Cache write 5 min', 'Write 5m'],
@@ -55,7 +55,7 @@ export default {
           h('caption', { class: 'sr-only' }, 'US dollars per million tokens'),
           h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Model'), COLS.map(([, t, short]) => h('th', { class: 'r', scope: 'col', title: t }, h('span', { class: 'th-long' }, t), h('span', { class: 'th-short', 'aria-hidden': 'true' }, short))))),
           h('tbody', null, priced.map(({ name, p, fam }) => h('tr', { 'data-key': name },
-            h('th', { scope: 'row' }, h('span', { class: 'swatch', style: { background: familyColor(fam) } }), name),
+            h('th', { scope: 'row' }, h('span', { class: 'swatch', style: { background: modelColor(name, fam) } }), name),
             COLS.map(([k]) => h('td', { class: k === 'output' ? 'r strong' : 'r' }, money(p[k])))))))),
         unpriced ? h('p', { class: 'hl-note' }, `No list price for ${unpriced} more ${unpriced === 1 ? 'model' : 'models'}.`) : null);
     }

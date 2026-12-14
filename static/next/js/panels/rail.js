@@ -8,7 +8,7 @@ import { h, patch, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { dataOf, heroId, isPinned, nowFrom, windowsByProvider } from '../select.js';
 import { setPin } from '../pin.js';
-import { providerName, splitLabel } from '../palette.js';
+import { providerColor, providerName, splitLabel } from '../palette.js';
 import { feedLine, staleNote } from '../panel.js';
 
 const clamp = (v) => Math.max(0, Math.min(100, v));
@@ -62,7 +62,9 @@ function row(w, now, auto, main) {
 function group(g, now, autoId, mainId) {
   const headId = `rw-grp-${String(g.provider).replace(/[^a-z0-9-]/gi, '_')}`;
   return h('li', { class: 'rw-grp', 'data-key': `grp:${g.provider}` },
-    h('h3', { class: 'rw-grp-h', id: headId }, providerName(g.provider) || 'Other'),
+    h('h3', { class: 'rw-grp-h', id: headId },
+      h('span', { class: 'rw-grp-mark', 'aria-hidden': 'true', style: { background: providerColor(g.provider) } }),
+      providerName(g.provider) || 'Other'),
     h('ol', { class: 'rw-list', 'aria-labelledby': headId },
       g.windows.map((w) => row(w, now, w.id === autoId, w.id === mainId))));
 }

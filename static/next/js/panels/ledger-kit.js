@@ -4,6 +4,7 @@
 import { h, listen, patch } from '../dom.js';
 import * as f from '../format.js';
 import { feedStatus } from '../panel.js';
+import { themeColors } from '../palette.js';
 import { DEFAULT_UI, uiOf, hasFilter } from './ledger-model.js';
 import { modelColors } from './ledger-colors.js';
 
@@ -48,8 +49,9 @@ export function closeSession(store) {
 const colorMemo = new WeakMap();
 // Colours for a derive() result: every model in the 30 days and the period.
 export function colorsFor(d) {
-  let c = colorMemo.get(d);
-  if (c) return c;
+  const tc = themeColors();
+  const cached = colorMemo.get(d);
+  if (cached && cached.paper === tc.paper) return cached.c;
   const costs = {};
   for (const day of d.daily30 || []) {
     for (const [m, v] of Object.entries(day.by_model || {})) costs[m] = (costs[m] || 0) + v;
@@ -59,8 +61,8 @@ export function colorsFor(d) {
   for (const list of [d.sessions30, d.sessions]) {
     for (const s of list) for (const p of s.parts) if (!(p.model in costs)) extra[p.model] = (extra[p.model] || 0) + p.cost;
   }
-  c = modelColors({ ...costs, ...extra });
-  colorMemo.set(d, c);
+  const c = modelColors({ ...costs, ...extra }, d.providers);
+  colorMemo.set(d, { paper: tc.paper, c });
   return c;
 }
 
@@ -83,6 +85,7 @@ export function svg(tag, attrs, ...children) {
 
 // Sparkline: area + line + end dot. max: fixed top (1 for shares) or auto.
 export function spark(vals, w, hgt, color, max) {
+  const tc = themeColors();
   const n = vals.length;
   const top = max || Math.max(1e-9, ...vals);
   const x = (i) => (n === 1 ? w / 2 : 1 + (i / (n - 1)) * (w - 4));
@@ -91,8 +94,8 @@ export function spark(vals, w, hgt, color, max) {
   return svg('svg', { class: 'spark', width: w, height: hgt, viewBox: `0 0 ${w} ${hgt}`, 'aria-hidden': 'true' },
     svg('polygon', { points: `${x(0)},${hgt - 1} ${pts} ${x(n - 1)},${hgt - 1}`, fill: color, opacity: 0.2 }),
     svg('polyline', { points: pts, fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round' }),
-    svg('line', { x1: 0, x2: w, y1: hgt - 1, y2: hgt - 1, stroke: '#161616', 'stroke-width': 1.5 }),
-    n ? svg('circle', { cx: x(n - 1), cy: y(vals[n - 1]), r: 2.6, fill: '#161616' }) : null);
+    svg('line', { x1: 0, x2: w, y1: hgt - 1, y2: hgt - 1, stroke: tc.ink, 'stroke-width': 1.5 }),
+    n ? svg('circle', { cx: x(n - 1), cy: y(vals[n - 1]), r: 2.6, fill: tc.ink }) : null);
 }
 
 // ---------------------------------------------------------------- tooltip

@@ -4,11 +4,11 @@
 import { h, patch, setText, segmented, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { feedLine } from '../panel.js';
+import { onThemeChange, themeColors } from '../palette.js';
 import { derive, dayStart, filterSets, uiOf } from './ledger-model.js';
 import { providerGroup, groupRank } from './ledger-colors.js';
 import { setPeriod, toggleFilter, colorsFor, svg, tooltip, tipRow, swatch, dayLabel } from './ledger-kit.js';
 
-const INK = '#161616', MUTED = '#5d5950', PAPER_2 = '#e8e1d2', GRID = 'rgba(22,22,22,.12)';
 const dateFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
 
 function niceStep(raw) {
@@ -28,9 +28,9 @@ function chartData(d) {
   });
 }
 
-function axes(g, m) {
+function axes(g, m, tc) {
   for (let v = 0; v <= m.top + 1e-9; v += m.step) {
-    g.append(svg('line', { x1: m.ml, x2: m.W - m.mr, y1: m.y(v), y2: m.y(v), stroke: v === 0 ? INK : GRID, 'stroke-width': v === 0 ? 3 : 1 }));
+    g.append(svg('line', { x1: m.ml, x2: m.W - m.mr, y1: m.y(v), y2: m.y(v), stroke: v === 0 ? tc.ink : tc.grid, 'stroke-width': v === 0 ? 3 : 1 }));
     g.append(svg('text', { x: m.ml - 6, y: m.y(v) + 4, 'text-anchor': 'end', class: 'ax', text: m.share ? `${Math.round(v * 100)}%` : f.usdShort(v) }));
   }
 }
@@ -52,7 +52,7 @@ function bars(g, m, days, c) {
 }
 
 // 100% stacked area: a migration reads as one band growing into another.
-function shares(g, m, days, c) {
+function shares(g, m, days, c, tc) {
   const xs = (i) => m.ml + i * m.bw + m.bw / 2;
   const cum = days.map(() => 0);
   const boxes = [];
@@ -65,7 +65,7 @@ function shares(g, m, days, c) {
     days.forEach((_, i) => { p += `L${xs(i)},${m.y(hi[i])}`; });
     p += `L${m.W - m.mr},${m.y(hi[days.length - 1])}L${m.W - m.mr},${m.y(lo[days.length - 1])}`;
     for (let i = days.length - 1; i >= 0; i -= 1) p += `L${xs(i)},${m.y(lo[i])}`;
-    g.append(svg('path', { d: `${p}L${m.ml},${m.y(lo[0])}Z`, fill: c.color(model).fill, stroke: '#f3eee3', 'stroke-width': 1 }));
+    g.append(svg('path', { d: `${p}L${m.ml},${m.y(lo[0])}Z`, fill: c.color(model).fill, stroke: tc.paper, 'stroke-width': 1 }));
     // Name the band where it is thickest, when the name fits.
     let best = -1, bd = 0;
     for (let i = 2; i < days.length - 2; i += 1) {
@@ -105,11 +105,11 @@ export default {
     // data shows the same day's tooltip again instead of dropping it.
     let hoverDay = null, pointer = null;
 
-    function bracketRects(lo, hi, m) {
+    function bracketRects(lo, hi, m, tc = themeColors()) {
       const x0 = m.ml + lo * m.bw, x1 = m.ml + (hi + 1) * m.bw;
-      return [svg('rect', { x: x0, y: m.mt - 10, width: x1 - x0, height: 5, fill: INK }),
-        lo > 0 ? svg('rect', { x: x0 - 1, y: m.mt - 10, width: 2, height: m.ih + 10, fill: INK }) : null,
-        hi < days.length - 1 ? svg('rect', { x: x1 - 1, y: m.mt - 10, width: 2, height: m.ih + 10, fill: INK }) : null];
+      return [svg('rect', { x: x0, y: m.mt - 10, width: x1 - x0, height: 5, fill: tc.ink }),
+        lo > 0 ? svg('rect', { x: x0 - 1, y: m.mt - 10, width: 2, height: m.ih + 10, fill: tc.ink }) : null,
+        hi < days.length - 1 ? svg('rect', { x: x1 - 1, y: m.mt - 10, width: 2, height: m.ih + 10, fill: tc.ink }) : null];
     }
     const shadeAttrs = (lo, hi, m) => ({ x: m.ml + lo * m.bw, width: (hi + 1 - lo) * m.bw });
 
@@ -154,11 +154,12 @@ export default {
       const m = { W, H, ml, mr, mt, ih, bw, step, top, share, y: (v) => mt + ih - (v / top) * ih };
       // The bracket and shade are part of the new tree, so the patch below
       // leaves them where they are when the period did not change.
+      const tc = themeColors();
       const [lo, hi] = periodIdx(d);
-      const shade = svg('rect', { class: 'lo-shade', y: mt - 10, height: ih + 10, fill: PAPER_2, ...shadeAttrs(lo, hi, m) });
+      const shade = svg('rect', { class: 'lo-shade', y: mt - 10, height: ih + 10, fill: tc.paper2, ...shadeAttrs(lo, hi, m) });
       const body = svg('g');
-      axes(body, m);
-      (share ? shares : bars)(body, m, days, c);
+      axes(body, m, tc);
+      (share ? shares : bars)(body, m, days, c, tc);
       const ticks = svg('g');
       days.forEach((x, i) => {
         const today = i === days.length - 1;
@@ -166,11 +167,11 @@ export default {
         if (!(new Date(x.t * 1000).getDay() === 1 || today) || (!today && W - mr - (ml + i * bw + bw / 2) < 72)) return;
         ticks.append(svg('text', { x: today ? W - mr : ml + i * bw + bw / 2, y: H - 8, 'text-anchor': today ? 'end' : 'middle', class: 'ax', text: today ? 'Today' : dateFmt.format(new Date(x.t * 1000)) }));
       });
-      const hover = svg('rect', { class: 'lo-hover', y: mt, width: bw, height: ih, fill: 'none', stroke: INK, 'stroke-width': 2, visibility: 'hidden', 'pointer-events': 'none' });
-      const brk = svg('g', { class: 'lo-brk' }, ...bracketRects(lo, hi, m));
+      const hover = svg('rect', { class: 'lo-hover', y: mt, width: bw, height: ih, fill: 'none', stroke: tc.ink, 'stroke-width': 2, visibility: 'hidden', 'pointer-events': 'none' });
+      const brk = svg('g', { class: 'lo-brk' }, ...bracketRects(lo, hi, m, tc));
       const hit = svg('rect', { x: ml, y: 0, width: iw, height: H, fill: 'transparent', class: 'lo-hit' });
       const defs = svg('defs', null, svg('pattern', { id: 'lo-hatch', width: 6, height: 6, patternUnits: 'userSpaceOnUse', patternTransform: 'rotate(45)' },
-        svg('rect', { width: 2.2, height: 6, fill: 'rgba(243,238,227,.6)' })));
+        svg('rect', { width: 2.2, height: 6, fill: tc.paper, opacity: 0.6 })));
       const label = `${share ? 'Share of daily cost' : 'Daily cost'} by model for ${days.length} days. The selected period is marked with a black bracket.`;
       // patch() keeps the drawn nodes and changes only what moved; look the
       // bracket, the shade and the hover frame up again in the kept tree.
@@ -249,12 +250,17 @@ export default {
     wrap.addEventListener('pointercancel', () => { drag = null; draw(true); });
     wrap.addEventListener('pointerleave', () => { if (drag === null) hideTip(); });
 
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => draw(false)) : null;
+    let resizeRaf = 0;
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = requestAnimationFrame(() => draw(false));
+    }) : null;
     if (ro) ro.observe(wrap);
+    const unsubTheme = onThemeChange(() => draw(true));
 
     return {
       update(s) { if (uiOf(s)) draw(false); },
-      destroy() { if (ro) ro.disconnect(); tip.destroy(); },
+      destroy() { unsubTheme(); cancelAnimationFrame(resizeRaf); if (ro) ro.disconnect(); tip.destroy(); },
     };
   },
 };

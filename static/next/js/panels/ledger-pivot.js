@@ -5,6 +5,7 @@ import { h, patch, setText, segmented, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { derive, matched, dayStart, daysBetween, hasFilter, projectLabel } from './ledger-model.js';
 import { providerGroup } from './ledger-colors.js';
+import { onThemeChange, themeColors } from '../palette.js';
 import { colorsFor, swatch, spark, money, pct0, toggleFilter, setPeriod, dayLabel, ledgerWait, ledgerStatus } from './ledger-kit.js';
 
 const DIMS = [['project', 'Project'], ['model', 'Model'], ['machine', 'Machine'], ['tool', 'Tool'], ['day', 'Day']];
@@ -116,7 +117,7 @@ function cell(k, r, ctx) {
     const v = r.cost ? r.sub / r.cost : 0;
     return h('td', { class: 'pv-r c-opt' }, h('span', { class: 'sub-pct' }, pct0(v), h('i', null, h('u', { style: { width: `${v * 100}%` } }))));
   }
-  if (k === 'trend') return h('td', { class: 'c-trend' }, spark(r.trend, 92, 24, dim === 'model' ? c.color(r.key).line : '#161616'));
+  if (k === 'trend') return h('td', { class: 'c-trend' }, spark(r.trend, 92, 24, dim === 'model' ? c.color(r.key).line : themeColors().ink));
   if (k === 'top') {
     const top = Object.keys(r.models).sort((a, b) => r.models[b] - r.models[a])[0];
     return h('td', null, top ? h('span', { class: 'pv-top' }, swatch(c.color(top).fill), h('span', { class: 't' }, top)) : h('span', { class: 'muted' }, f.DASH));
@@ -218,6 +219,7 @@ export default {
           : dim === 'model' ? 'Active time counts each run, so subagent time adds on. Click a model to filter.'
             : 'Click a row to filter every panel to it.');
     }
-    return { update() { render(false); } };
+    const unsubTheme = onThemeChange(() => render(true));
+    return { update() { render(false); }, destroy() { unsubTheme(); } };
   },
 };

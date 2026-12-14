@@ -194,7 +194,7 @@ class ProviderLimitWindow(BaseModel):
 class ProviderLimitSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["codex", "opencode-go", "opencode-zen"]
+    provider: Literal["codex", "opencode-go", "opencode-zen", "google-ai-ultra"]
     observed_at_epoch: float | None = Field(default=None, ge=0, le=10**11)
     windows: list[ProviderLimitWindow] = Field(default_factory=list, max_length=8)
     # The provider's own plan label ("plus", "enterprise", ...), shown as-is
@@ -238,7 +238,7 @@ class ProviderUsageRequest(BaseModel):
     machine: str = Field(min_length=1, max_length=128)
     # Required for fleet clients. The Antigravity reporter is personal only.
     account_class: Literal["work", "personal"]
-    limits: list[ProviderSnapshot] = Field(max_length=5)
+    limits: list[ProviderSnapshot] = Field(max_length=8)
 
     @model_validator(mode="after")
     def antigravity_is_personal(self):

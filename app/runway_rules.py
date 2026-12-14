@@ -8,6 +8,8 @@ trend[bucket].tight_epoch, the one forecast the dashboard shows.
 
 import math
 
+from .providers import auto_binds
+
 # A window that resets within this long of when it would fill (or of now,
 # for a short window) costs at most this much waiting: "waitable".
 WAITABLE_S = 3600
@@ -74,20 +76,21 @@ def fill_epoch(window):
 
 def never_binds(window):
     """True for a window whose provider must never be the hero."""
-    return str(window.get("provider") or "").startswith(
-        NEVER_BINDING_PROVIDER_PREFIX)
+    return not auto_binds(window.get("provider"))
 
 
 def binding(windows, now=None):
     """id of the long window most likely to stop work, or None.
 
-    When no long window is at risk, the main limit binds (claude:seven_day,
-    or the month meter in work scope): early in a window the other
-    providers' projections would otherwise take the hero from a limit that
-    is merely too early to project (owner decision, 2026-10-15).
+    When no fresh long window is at risk, the main limit binds when fresh
+    (claude:seven_day, or the month meter in work scope): early in a window the
+    other providers' projections would otherwise take the hero from a limit
+    that is merely too early to project (owner decision, 2026-10-15). When
+    that default is stale (or absent) and another provider has a fresh window,
+    the fresh provider takes the hero instead of staying trapped on old data.
 
-    A provider in NEVER_BINDING_PROVIDER_PREFIX (Antigravity) is not a
-    candidate at all: its quota stops agy jobs only.
+    A provider with auto_binds=False (Antigravity) is not a candidate at all:
+    its quota stops agy jobs only.
 
     Otherwise the window that fills first binds; without one that fills
     before its reset, the highest score. A high projected percent early in
@@ -101,18 +104,21 @@ def binding(windows, now=None):
     """
     long_windows = [w for w in windows
                     if w.get("kind") in LONG_KINDS and not never_binds(w)]
-    if not any(at_risk(w) for w in long_windows):
-        ids = {w.get("id") for w in long_windows}
-        calm = next((d for d in CALM_DEFAULTS if d in ids), None)
+    fresh_long = [w for w in long_windows if not w.get("stale")]
+    candidates = fresh_long or long_windows
+    if not any(at_risk(w) for w in candidates):
+        scored_ids = {w.get("id") for w in candidates if _score(w) is not None}
+        calm = next((d for d in CALM_DEFAULTS if d in scored_ids), None)
         if calm is not None:
             return calm
-    scored = [(w, _score(w)) for w in long_windows]
+    scored = [(w, _score(w)) for w in candidates]
     scored = [(w, s) for w, s in scored if s is not None]
-    fresh = [(w, s) for w, s in scored if not w.get("stale")]
-    pool = fresh or scored
-    if not pool:
+    if not scored and fresh_long:
+        scored = [(w, _score(w)) for w in long_windows]
+        scored = [(w, s) for w, s in scored if s is not None]
+    if not scored:
         return None
-    filling = [(w, fill_epoch(w)) for w, _ in pool]
+    filling = [(w, fill_epoch(w)) for w, _ in scored]
     filling = [(w, t) for w, t in filling if t is not None]
     if filling:
         def rank(wt):
@@ -120,7 +126,7 @@ def binding(windows, now=None):
             full_now = _num(now) and t <= now
             return (bool(w.get("waitable")) and not full_now, t)
         return min(filling, key=rank)[0]["id"]
-    return max(pool, key=lambda ws: ws[1])[0]["id"]
+    return max(scored, key=lambda ws: ws[1])[0]["id"]
 
 
 def full_epoch(window):

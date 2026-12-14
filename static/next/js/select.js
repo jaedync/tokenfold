@@ -27,6 +27,30 @@ export function claudeShortWindow(runway) {
   return runway.windows.find((w) => w.provider === 'claude' && w.kind === 'short') || null;
 }
 
+// Active short window for the hero and masthead gauge: prefers the hero
+// provider's own short window (fresh first), then falls back to the fullest
+// fresh short window across any provider (breaking ties toward Claude).
+// Returns null for the monthly work billing meter.
+export function shortWindowFor(runway, hero = null) {
+  if (!runway || !Array.isArray(runway.windows)) return null;
+  if (hero && hero.kind === 'month') return null;
+  const shorts = runway.windows.filter((w) => w.kind === 'short');
+  if (!shorts.length) return null;
+  const pickBest = (list) => {
+    const fresh = list.filter((w) => !w.stale);
+    const pool = fresh.length ? fresh : list;
+    return pool.slice().sort((a, b) =>
+      ((b.pct ?? -1) - (a.pct ?? -1))
+      || (a.provider === 'claude' ? -1 : b.provider === 'claude' ? 1 : 0)
+      || rankOf(PROVIDER_ORDER, a.provider) - rankOf(PROVIDER_ORDER, b.provider))[0] || null;
+  };
+  if (hero && hero.provider) {
+    const mine = shorts.filter((w) => w.provider === hero.provider);
+    if (mine.length) return pickBest(mine);
+  }
+  return pickBest(shorts);
+}
+
 const KIND_RANK = { short: 0, long: 1, month: 2 };
 const rankOf = (order, key) => { const i = order.indexOf(key); return i < 0 ? order.length : i; };
 
@@ -57,15 +81,19 @@ export function windowsByProvider(runway) {
 }
 
 // One window per other provider, the fullest, for "room elsewhere".
-export function roomElsewhere(runway) {
+// Excludes the active hero's provider (falling back to 'claude' for legacy callers).
+export function roomElsewhere(runway, hero = null) {
   if (!runway || !Array.isArray(runway.windows)) return [];
+  const skipProvider = hero && hero.provider ? hero.provider : 'claude';
   const best = new Map();
   for (const w of runway.windows) {
-    if (w.provider === 'claude' || typeof w.pct !== 'number') continue;
+    if (w.provider === skipProvider || typeof w.pct !== 'number') continue;
     const cur = best.get(w.provider);
     if (!cur || w.pct > cur.pct) best.set(w.provider, w);
   }
-  return [...best.values()];
+  return [...best.values()].sort((a, b) =>
+    rankOf(PROVIDER_ORDER, a.provider) - rankOf(PROVIDER_ORDER, b.provider)
+    || String(a.provider).localeCompare(String(b.provider)));
 }
 
 // Server "now" in epoch seconds: browser time corrected by the feed's skew.

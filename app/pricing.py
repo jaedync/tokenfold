@@ -11,6 +11,7 @@ from .config import LITELLM_URL, PRICING_CACHE_TTL
 import sqlite3
 
 from . import db
+from .providers import PROVIDER_DISPLAY
 
 MODEL_DISPLAY = {
     "claude-fable-5": "Fable 5",
@@ -169,19 +170,7 @@ REPORTED_COST_SUM_SQL = (
 )
 
 
-_PROVIDER_DISPLAY = {
-    "anthropic": "Anthropic",
-    "antigravity": ANTIGRAVITY_DISPLAY,
-    "google": "Google",
-    "google-ai-ultra": "Google AI Ultra",
-    "huggingface": "Hugging Face",
-    "openai": "OpenAI",
-    "openai-codex": "OpenAI Codex",
-    "opencode-go": "OpenCode Go",
-    "openrouter": "OpenRouter",
-    "redarch-local": "RedArch Local",
-    "unknown": "Unknown",
-}
+_PROVIDER_DISPLAY = dict(PROVIDER_DISPLAY)
 
 
 def _title_identifier(value: str) -> str:
@@ -199,6 +188,9 @@ def _pi_model_name(provider: str, model: str) -> str:
     leaf = re.sub(r"^Deepseek\b", "DeepSeek", leaf)
     leaf = re.sub(r"^Ox\b", "OX", leaf)
     leaf = re.sub(r"^(GPT-[0-9.]+)O\b", r"\1o", leaf)
+    leaf = re.sub(r"^O([134])(?=\b|$)", r"o\1", leaf)
+    leaf = re.sub(r"\b([0-9]+)b\b", r"\1B", leaf)
+    leaf = re.sub(r"\bA([0-9]+)b\b", r"A\1B", leaf)
     return leaf
 
 

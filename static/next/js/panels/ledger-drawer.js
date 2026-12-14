@@ -6,6 +6,7 @@ import { h, patch, setText } from '../dom.js';
 import * as f from '../format.js';
 import { derive, matched, normalize, sessionName, clientName, projectLabel, peakParallel } from './ledger-model.js';
 import { colorsFor, swatch, money, pct0, tokens, plural, closeSession, openSession } from './ledger-kit.js';
+import { onThemeChange } from '../palette.js';
 import { renderGantt, runTree } from './ledger-fanout.js';
 
 const SERVED = {
@@ -198,8 +199,18 @@ export default {
       if (!drawer.contains(document.activeElement)) { ev.preventDefault(); first.focus(); } else if (ev.shiftKey && document.activeElement === first) { ev.preventDefault(); last.focus(); } else if (!ev.shiftKey && document.activeElement === last) { ev.preventDefault(); first.focus(); }
     }
     document.addEventListener('keydown', onKey);
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => { if (openId) { const g = bodyEl.querySelector('.gantt'); if (g && g.dataset.w !== String(g.clientWidth)) render(null); } }) : null;
+    let resizeRaf = 0;
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      if (!openId) return;
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = requestAnimationFrame(() => {
+        if (!openId) return;
+        const g = bodyEl.querySelector('.gantt');
+        if (g && g.dataset.w !== String(g.clientWidth)) render(null);
+      });
+    }) : null;
     if (ro) ro.observe(drawer);
+    const unsubTheme = onThemeChange(() => { if (openId) render(null); });
 
     return {
       update(s) {
@@ -209,6 +220,8 @@ export default {
         if (openId && d !== seenD) { seenD = d; render(null); }
       },
       destroy() {
+        unsubTheme();
+        cancelAnimationFrame(resizeRaf);
         document.removeEventListener('keydown', onKey);
         if (ctrl) ctrl.abort();
         if (ro) ro.disconnect();

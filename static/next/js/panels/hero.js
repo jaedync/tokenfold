@@ -5,9 +5,9 @@
 // only picks words for them.
 import { h, patch, setText, setAttr, approx } from '../dom.js';
 import * as f from '../format.js';
-import { bindingWindow, claudeShortWindow, dataOf, isPinned, roomElsewhere, nowFrom } from '../select.js';
+import { bindingWindow, dataOf, isPinned, roomElsewhere, shortWindowFor, nowFrom } from '../select.js';
 import { setPin } from '../pin.js';
-import { familyColor, splitLabel } from '../palette.js';
+import { familyColor, providerColor, splitLabel } from '../palette.js';
 import { feedLine, staleNote } from '../panel.js';
 
 const PACE_WORD = { above: 'over pace', on: 'on pace', below: 'under pace', too_early: 'too early' };
@@ -86,9 +86,9 @@ function burnDetail(now, meterRate, offAuto) {
   return [
     h('div', { class: 'burn-sub' }, 'Live sessions, share of the meter rate'),
     h('div', { class: 'burnbar', role: 'img', 'aria-label': `Live sessions explain ≈${Math.round(sum / scale * 100)}% of the meter rate` },
-      rows.map((x) => h('span', { 'data-key': x.id, style: { width: `${x.share_of_binding_pct_per_h / scale * 100}%`, background: familyColor(x.family) } }))),
+      rows.map((x) => h('span', { 'data-key': x.id, style: { width: `${x.share_of_binding_pct_per_h / scale * 100}%`, background: familyColor(x.family, x.model, x.provider) } }))),
     h('ul', { class: 'burn-list' }, rows.map((x) => h('li', { 'data-key': x.id },
-      h('span', { class: 'swatch', style: { background: familyColor(x.family) } }),
+      h('span', { class: 'swatch', style: { background: familyColor(x.family, x.model, x.provider) } }),
       h('span', { class: 'bn' }, h('b', null, x.machine), ` ${x.project || ''}`, x.subagents ? ` · ${x.subagents} sub` : ''),
       h('span', { class: 'bv' }, `≈+${x.share_of_binding_pct_per_h.toFixed(2)}%/h`),
       h('span', { class: 'bd' }, `≈${f.usd(x.burn_usd_per_h, { cents: false })}/h`)))),
@@ -100,7 +100,9 @@ export default {
   label: 'Binding window',
   mount(el, ctx) {
     const kick = h('span', { class: 'kicker', id: 'hero-k' }, 'Binding window');
-    const name = h('b', null, f.DASH);
+    const provMark = h('span', { class: 'hero-prov-mark', 'aria-hidden': 'true', hidden: true });
+    const nameText = h('span', null, f.DASH);
+    const name = h('b', null, provMark, nameText);
     const auto = h('button', { class: 'hero-auto', type: 'button', hidden: true,
       title: 'Let the dashboard pick the window' }, 'Back to auto');
     auto.addEventListener('click', () => {
@@ -150,7 +152,9 @@ export default {
       const antigravity = w.provider === 'antigravity-gemini' || w.provider === 'antigravity-claude-gpt';
       const showDollars = !antigravity || !f.missing(w.implied_window_usd);
       setText(kick, pinned ? 'Pinned window' : 'Binding window');
-      setText(name, w.label);
+      provMark.hidden = false;
+      provMark.style.background = providerColor(w.provider);
+      setText(nameText, w.label);
       patch(big, f.missing(w.pct) ? f.DASH : String(Math.floor(w.pct)), h('small', null, '%'));
       patch(unit, 'used', h('span', null, 'of the window'));
       setMeter(w.pct, p.projected_pct, p.expected_pct,
@@ -168,7 +172,7 @@ export default {
           f.missing(w.usd_per_point) ? 'value per point unknown' : `${(100 - w.pct).toFixed(1)} pts × ≈${f.usd(w.usd_per_point, { cents: true })} per point`) : null);
       if (antigravity) burn.hidden = true;
       else renderBurn(w, s, offAuto);
-      renderShort(s);
+      renderShort(s, w);
       note.hidden = !showDollars;
       patch(note, h('b', null, 'Dollars are API-equivalent at list price, not billed.'),
         ' Your subscription pays for them. They show what the rest of the quota is worth.');
@@ -184,19 +188,20 @@ export default {
         burnDetail(dataOf(s.now), h1, offAuto));
     }
 
-    function renderShort(s) {
+    function renderShort(s, hero) {
       const runway = dataOf(s.runway);
-      const fh = claudeShortWindow(runway);
-      short.hidden = !fh;
-      if (!fh) return;
+      const fh = shortWindowFor(runway, hero);
+      const room = roomElsewhere(runway, hero).map((w) => h('b', null, `${splitLabel(w).prov} ${splitLabel(w).name.toLowerCase()} ${f.pct(w.pct)}`));
+      short.hidden = !fh && !room.length;
+      if (short.hidden) return;
       const now = nowFrom(s);
-      const chip = fh.waitable ? h('span', { class: 'chip chip-yellow', title: 'If it fills, a wait for its reset is short' }, 'Waitable')
-        : (fh.verdict === 'tight' || fh.verdict === 'runs_out') ? h('span', { class: 'chip chip-red' }, 'Watch') : null;
-      const room = roomElsewhere(runway).map((w) => h('b', null, `${splitLabel(w).prov} ${splitLabel(w).name.toLowerCase()} ${f.pct(w.pct)}`));
-      patch(short, h('div', { class: 'kicker' }, 'Short window'),
-        h('div', { class: 'short-row' }, h('span', null, `${splitLabel(fh).prov} ${splitLabel(fh).name}`),
+      const chip = fh && fh.waitable ? h('span', { class: 'chip chip-yellow', title: 'If it fills, a wait for its reset is short' }, 'Waitable')
+        : fh && (fh.verdict === 'tight' || fh.verdict === 'runs_out') ? h('span', { class: 'chip chip-red' }, 'Watch') : null;
+      patch(short,
+        fh ? h('div', { class: 'kicker' }, 'Short window') : null,
+        fh ? h('div', { class: 'short-row' }, h('span', null, `${splitLabel(fh).prov} ${splitLabel(fh).name}`),
           h('span', { class: 'num' }, f.pct(fh.pct)),
-          h('span', null, `resets ${f.when(fh.resets_at, now)} · in ${f.dur(fh.resets_at - now, true)}`), chip),
+          h('span', null, `resets ${f.when(fh.resets_at, now)} · in ${f.dur(fh.resets_at - now, true)}`), chip) : null,
         room.length ? h('div', { class: 'elsewhere' }, 'Room elsewhere: ', room.flatMap((r, i) => (i ? [' · ', r] : [r])), '.') : null);
     }
 
@@ -205,7 +210,9 @@ export default {
       const b = budget || {};
       const projPct = !f.missing(b.projected_usd) && b.budget_usd ? b.projected_usd / b.budget_usd * 100 : p.projected_pct;
       setText(kick, 'Billing meter');
-      setText(name, w.label);
+      provMark.hidden = false;
+      provMark.style.background = providerColor(w.provider || 'anthropic');
+      setText(nameText, w.label);
       patch(big, f.missing(w.pct) ? f.DASH : String(Math.floor(w.pct)), h('small', null, '%'));
       patch(unit, 'of budget', h('span', null, `${f.usd(b.spent_usd ?? w.usd_spent)} of ${f.usd(b.budget_usd)}`));
       setMeter(w.pct, projPct, p.expected_pct,
@@ -237,10 +244,13 @@ export default {
       const pinned = isPinned(runway, s.pin);
       auto.hidden = !(w && pinned);
       if (line || !w) {
-        patch(state, line || (runway ? h('div', { class: 'p-state' }, 'No limit window has data yet.',
-          h('small', null, 'The quota feed reports every 2 min.')) : null));
+        const hasWindows = Boolean(runway && Array.isArray(runway.windows) && runway.windows.length);
+        patch(state, line || (runway ? h('div', { class: 'p-state' },
+          hasWindows ? 'No automatic main window.' : 'No limit window has data yet.',
+          h('small', null, hasWindows ? 'Select any long window in All windows to pin it here.' : 'The quota feeds report as snapshots arrive.')) : null));
         body.hidden = true;
-        setText(name, '');
+        provMark.hidden = true;
+        setText(nameText, '');
         return;
       }
       patch(state);

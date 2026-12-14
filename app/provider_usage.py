@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 
 from .db import get_conn, write_txn
 from .event_dedupe import not_pi_copy
+from .providers import ANTIGRAVITY_PROVIDERS, PROVIDER_EVENT_IDS
 from .quota_freshness import fresh_observation, quota_window_valid
 from .usage_pace import FIVE_HOUR_S, WEEK_S, usage_pace
 
@@ -22,16 +23,11 @@ MAX_SNAPSHOT_AGE_S = 24 * 3600
 # A bad client clock must not create an effectively immortal snapshot that
 # rejects every later, correctly timestamped one.
 MAX_CLOCK_SKEW_S = 300
-_PROVIDER_EVENT_IDS = {
-    "codex": ("openai-codex",),
-    "opencode-go": ("opencode-go",),
-    "opencode-zen": ("opencode", "opencode-zen"),
-}
+_PROVIDER_EVENT_IDS = PROVIDER_EVENT_IDS
+# Core month-cost keys always returned (even at 0) for API backwards compatibility;
+# additional reportable providers appear once they have non-zero month spend.
+_CORE_MONTH_COST_PROVIDERS = ("codex", "opencode-go", "opencode-zen")
 _SCOPE_FOR_ACCOUNT_CLASS = {"work": "enterprise", "personal": "personal"}
-ANTIGRAVITY_PROVIDERS = {
-    "antigravity-gemini": "Antigravity Gemini",
-    "antigravity-claude-gpt": "Antigravity Claude/GPT",
-}
 _ANTIGRAVITY_WINDOWS = {
     "five_hour": ("5-hour", FIVE_HOUR_S),
     "seven_day": ("7-day", WEEK_S),
@@ -146,18 +142,20 @@ def _month_reported_costs(conn, now, scope):
         (*provider_ids, month_start, now),
     ).fetchall()
     raw = {row["provider"]: float(row["cost"] or 0) for row in rows}
-    return {
-        key: round(sum(raw.get(pid, 0) for pid in provider_ids), 2)
-        for key, provider_ids in _PROVIDER_EVENT_IDS.items()
-    }
+    totals = {}
+    for key, pids in _PROVIDER_EVENT_IDS.items():
+        val = round(sum(raw.get(pid, 0) for pid in pids), 2)
+        if key in _CORE_MONTH_COST_PROVIDERS or val > 0:
+            totals[key] = val
+    return totals
 
 
 def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _codex_window_label(window):
-    """Codex primary is a slot, not a duration (Pro Lite uses a weekly primary)."""
+def _duration_window_label(window):
+    """Derive a duration label when a provider reports slots rather than names."""
     seconds = window.get("window_seconds")
     if _finite(seconds) and seconds > 0:
         for unit, size in (("day", 86400), ("hour", 3600), ("minute", 60)):
@@ -166,6 +164,9 @@ def _codex_window_label(window):
         return f"{int(seconds)}-second limit"
     return {"primary": "Primary limit", "secondary": "Secondary limit"}.get(
         window.get("key"), "Usage limit")
+
+
+_codex_window_label = _duration_window_label
 
 
 def _window_reported_cost(conn, scope, provider, start, end):
@@ -203,7 +204,9 @@ def _fresh_windows(snapshot, provider, now, conn, scope, include_costs):
                 continue
             label, duration = _ANTIGRAVITY_WINDOWS[key]
         else:
-            label = _codex_window_label(raw) if provider == "codex" else raw.get("label")
+            label = (_duration_window_label(raw)
+                     if provider == "codex" or not raw.get("label")
+                     else raw.get("label"))
         window = {
             "key": key,
             "label": label,

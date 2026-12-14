@@ -31,18 +31,15 @@ from .auth import require_dashboard_auth
 from .config import TZ_NAME
 from .db import read_conn
 from .now import _safe, scoped_sessions
-from .pricing import _PROVIDER_DISPLAY
+from .providers import model_family, provider_id as _registry_provider_id
 
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-_PROVIDER_IDS = {v.lower(): k for k, v in _PROVIDER_DISPLAY.items()}
-
 
 def provider_id(display: str) -> str:
     """'Anthropic' -> 'anthropic', 'OpenCode Go' -> 'opencode-go'."""
-    low = display.strip().lower()
-    return _PROVIDER_IDS.get(low, low.replace(" ", "-"))
+    return _registry_provider_id(display)
 
 
 def by_model(model_json: str) -> list[dict]:
@@ -57,7 +54,7 @@ def by_model(model_json: str) -> list[dict]:
         row["usd"] += md.get("cost", 0.0) or 0.0
         row["tokens"] += sum(md.get(k, 0) or 0 for k in
                              ("input", "output", "cache_write", "cache_read"))
-    rows = [{"model": model, "family": agent_state._family(model),
+    rows = [{"model": model, "family": model_family(model, provider),
              "provider": provider, "usd": v["usd"], "tokens": v["tokens"]}
             for (provider, model), v in merged.items()]
     return sorted(rows, key=lambda r: (-r["usd"], r["model"]))

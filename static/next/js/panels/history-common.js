@@ -1,10 +1,10 @@
 // Shared by the History panels: month labels, the model series of
 // /api/spend-history and their colours. Pure functions; no DOM.
-import { familyOf, FAMILY_ORDER } from '../palette.js';
+import { familyOf, familyVar, FAMILY_ORDER, groupRank, providerGroup, providerName } from '../palette.js';
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-// "2026-09" -> {short: "Sep", long: "September 2026"-like "Sep 2026", year: 2026}
+// "2026-09" -> {short: "Sep", long: "Sep 2026", year: 2026}
 export function monthLabel(key) {
   const [y, m] = String(key || '').split('-').map(Number);
   const short = MONTHS[(m || 1) - 1] || String(key);
@@ -12,14 +12,19 @@ export function monthLabel(key) {
 }
 
 // The spend-history keys: Claude Code rows are bare display names ("Opus 5.5"),
-// Pi rows say "Provider / Model". The same model from both clients is one series.
-const CLAUDE_FAMILIES = new Set(['opus', 'fable', 'sonnet', 'haiku']);
-
+// Pi and Antigravity rows say "Provider / Model". Legacy provider prefixes
+// ("Opencode", "Fw01") normalize to canonical names so History never splits
+// across a daily_summary rebuild.
 export function splitModelKey(key) {
   const s = String(key || '');
   const i = s.indexOf(' / ');
-  if (i > 0) return { provider: s.slice(0, i), model: s.slice(i + 3) };
-  return { provider: CLAUDE_FAMILIES.has(familyOf(s)) ? 'Anthropic' : 'Other', model: s };
+  if (i > 0) {
+    const rawProv = s.slice(0, i);
+    const low = rawProv.trim().toLowerCase();
+    const prov = (low === 'opencode' || low === 'fw01') ? providerName(low) : rawProv;
+    return { provider: prov, model: s.slice(i + 3) };
+  }
+  return { provider: providerGroup(s), model: s };
 }
 
 // A series below this share of the whole range folds into "<provider> · other".
@@ -62,7 +67,7 @@ export function buildSeries(months) {
   const series = [...sums.entries()].map(([id, total]) => {
     const [provider, model] = id.split('\u0000');
     const other = model === '*';
-    return { id, provider, model: other ? 'Other models' : model, other, total, family: other ? 'other' : familyOf(model) };
+    return { id, provider, model: other ? 'Other models' : model, other, total, family: other ? 'other' : familyOf(model, provider) };
   });
   const colored = colorSeries(series);
   const providers = groupProviders(colored);
@@ -78,27 +83,26 @@ function familyRank(fam) {
 
 const SHADES = [
   (v) => `var(${v})`,
-  (v) => `color-mix(in srgb, var(${v}) 55%, var(--paper))`,
-  (v) => `color-mix(in srgb, var(${v}) 60%, var(--ink))`,
-  (v) => `color-mix(in srgb, var(${v}) 30%, var(--paper))`,
-  (v) => `color-mix(in srgb, var(${v}) 80%, var(--paper))`,
+  (v) => `color-mix(in srgb, var(${v}) 64%, var(--shade-mix))`,
+  (v) => `color-mix(in srgb, var(${v}) 70%, var(--ink))`,
+  (v) => `color-mix(in srgb, var(${v}) 48%, var(--shade-mix))`,
+  (v) => `color-mix(in srgb, var(${v}) 82%, var(--shade-mix))`,
 ];
-const FAMILY_VAR = {
-  opus: '--m-opus', fable: '--m-fable', sonnet: '--m-sonnet', haiku: '--m-haiku',
-  deepseek: '--m-deepseek', glm: '--m-glm', gpt: '--m-gpt',
-};
 
-// Biggest model of a family gets the pure family colour; the next ones get shades.
+// Biggest model of a color token gets the pure pigment; additional models get shades.
 function colorSeries(series) {
-  const byFamily = new Map();
-  for (const s of [...series].sort((a, b) => b.total - a.total)) {
-    const n = byFamily.get(s.family) || 0;
-    byFamily.set(s.family, n + 1);
+  const byToken = new Map();
+  const withToken = series.map((s) => ({
+    ...s,
+    _var: s.other ? '--m-other' : familyVar(s.family, s.model, s.provider),
+  }));
+  for (const s of [...withToken].sort((a, b) => b.total - a.total)) {
+    const n = byToken.get(s._var) || 0;
+    byToken.set(s._var, n + 1);
     s.shade = n;
   }
-  return series.map((s) => {
-    const v = FAMILY_VAR[s.family] || '--m-other';
-    const color = s.other ? 'var(--m-other)' : SHADES[s.shade % SHADES.length](v);
+  return withToken.map(({ _var, ...s }) => {
+    const color = s.other ? 'var(--m-other)' : SHADES[s.shade % SHADES.length](_var);
     return { ...s, color, hatch: s.other };
   });
 }
@@ -111,11 +115,10 @@ function groupProviders(series) {
     p.series.push(s);
     map.set(s.provider, p);
   }
-  const rank = (p) => (p.name === 'Anthropic' ? 0 : p.name === 'Other' ? 2 : 1);
   return [...map.values()]
     .map((p) => ({ ...p, series: p.series.slice().sort((a, b) => Number(a.other) - Number(b.other)
       || familyRank(a.family) - familyRank(b.family) || b.total - a.total) }))
-    .sort((a, b) => rank(a) - rank(b) || b.total - a.total);
+    .sort((a, b) => groupRank(providerGroup(a.name, { [a.name]: a.name })) - groupRank(providerGroup(b.name, { [b.name]: b.name })) || b.total - a.total);
 }
 
 // A "nice" axis top and step for a maximum: 4 to 6 gridlines.

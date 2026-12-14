@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light">
+<meta name="color-scheme" content="light dark">
 <meta name="robots" content="noindex, nofollow">
 <title>Tokenfold</title>
 <link rel="icon" type="image/png" sizes="32x32" href="/static/favicon-32.png">
@@ -46,7 +46,7 @@
       <li><a href="#lab" data-view-link="lab">Lab</a></li>
     </ul>
   </nav>
-  <div class="mark" id="mark" aria-hidden="true" title="Blue column: Claude 5-hour window used. Red column: binding window used.">
+  <div class="mark" id="mark" aria-hidden="true" title="Blue column: active short window used. Red column: binding window used.">
     <span class="mk-col mk-blue"><span class="mk-cap"><small id="mk-short-k">5h</small><b id="mk-short-v">—</b></span><span class="mk-g"><i id="mk-short"></i></span></span>
     <span class="mk-col mk-red"><span class="mk-cap"><small id="mk-bind-k">limit</small><b id="mk-bind-v">—</b></span><span class="mk-g"><i id="mk-bind"></i></span></span>
     <span class="mk-yellow"><b></b></span>
@@ -59,7 +59,7 @@
 <main id="view" tabindex="-1"></main>
 
 <footer class="foot">
-  <span>Sources: Claude quota feed (every 2 min), Pi provider snapshots, live agent state, event ingest.</span>
+  <span>Sources: subscription quota feeds, Antigravity telemetry, live agent state, event ingest.</span>
   <span>{% if owner %}{{ owner }} · {% endif %}<a href="/classic?scope={{ scope }}">Classic dashboard</a></span>
   <noscript><span>This dashboard needs JavaScript. Use the <a href="/classic">classic dashboard</a>.</span></noscript>
 </footer>

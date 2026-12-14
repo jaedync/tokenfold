@@ -1,20 +1,23 @@
-"""Dollars per limit point of the binding Claude window. No routes.
+"""Dollars per limit point of the binding long window (any subscription plan). No routes.
 
 /api/now turns a session's burn ($/h) into the share of the binding window
 it eats per hour (points/h = $/h / $/point). $/point here is the simple
 ratio "API-equivalent spend in the current window / percent used", the same
-inputs /api/rate-limits shows as limit_window cost and pct. It needs a scan
-of up to 7 days of events (about 0.5 s on the production copy), so it is
-served from a background cache: /api/now never waits for it, and reports
-null until the first build lands.
+inputs /api/rate-limits and /api/provider-usage show as window cost and pct.
+It needs a scan of up to 7 days of events (about 0.5 s on the production
+copy), so it is served from a background cache: /api/now never waits for it,
+and reports null until the first build lands.
 
 Binding window: the hero window of /api/runway (runway_rules.binding), so
 the share and the hero's burn rate are points of one window. When that
-window is not a Claude 7-day window (a Codex or OpenCode Go window, or the
-month meter), the rate is None. Only personal scope has Claude
-subscription windows.
+window is a Claude 7-day window, the rate comes from Claude OAuth plus
+anthropic_only event cost. When a non-Claude subscription window (Codex,
+OpenCode Go, Google AI Ultra, etc.) binds and carries a finite positive
+usd_per_point, that rate is returned with its provider id. Only personal
+scope has subscription quota windows.
 """
 import json
+import math
 import sys
 import time
 
@@ -35,7 +38,7 @@ _CACHE = BackgroundCache(ttl=120, wait_s=0.0)
 
 def binding_rate(scope: str, now: float | None = None,
                  wait_s: float | None = None) -> dict | None:
-    """{"bucket", "usd_per_point"} or None (not ready, not applicable)."""
+    """{"bucket", "provider", "usd_per_point"} or None (not ready, not applicable)."""
     return _CACHE.get(scope, lambda: build_binding_rate(scope, now), wait_s)
 
 
@@ -44,24 +47,57 @@ def build_binding_rate(scope: str, now: float | None = None) -> dict | None:
     if scope != "personal" or sys.modules["app.config"].LOCKED_SCOPE == "enterprise":
         return None
     with read_conn(snapshot=True) as conn:
-        stored = _oauth_row(conn)
-        if stored is None:
-            return None
-        observed = stored.get("observed_at_epoch")
-        if not isinstance(observed, (int, float)) or now - observed > MAX_OBSERVATION_AGE_S:
-            return None
-        source = stored.get("source")
-        best = _binding_bucket(conn, stored.get("data") or {}, observed,
-                               source, now, _hero_key(scope, conn))
-        if best is None:
-            return None
-        key, pct, start = best
-        by_model = compute_window_cost_by_model(conn, start, observed, scope=scope,
-                                                anthropic_only=True)
+        runway = _runway_snapshot(scope, conn)
+        hero = runway.get("binding") or ""
+        provider, _, key = hero.partition(":")
+        if provider == "claude" and (key == "seven_day" or key.startswith("scoped:")):
+            return _claude_binding_rate(conn, scope, key, now)
+        return _provider_binding_rate(runway, hero, now)
+
+
+def _runway_snapshot(scope: str, conn) -> dict:
+    from .runway import build_runway  # runway imports the api module
+    return build_runway(scope, conn)
+
+
+def _claude_binding_rate(conn, scope: str, hero_key: str, now: float) -> dict | None:
+    stored = _oauth_row(conn)
+    if stored is None:
+        return None
+    observed = stored.get("observed_at_epoch")
+    if not isinstance(observed, (int, float)) or now - observed > MAX_OBSERVATION_AGE_S:
+        return None
+    source = stored.get("source")
+    best = _binding_bucket(conn, stored.get("data") or {}, observed,
+                           source, now, hero_key)
+    if best is None:
+        return None
+    key, pct, start = best
+    by_model = compute_window_cost_by_model(conn, start, observed, scope=scope,
+                                            anthropic_only=True)
     cost = sum(v for name, v in by_model.items() if _counts_for(key, name))
     if cost <= 0:
         return None                     # no evidence: a 0 rate would divide
-    return {"bucket": key, "usd_per_point": cost / pct}
+    return {"bucket": key, "provider": "claude", "usd_per_point": cost / pct}
+
+
+def _provider_binding_rate(runway: dict, hero: str, now: float) -> dict | None:
+    """$/point for a non-Claude subscription window when it is the hero."""
+    if not hero:
+        return None
+    win = next((w for w in runway.get("windows") or () if w.get("id") == hero), None)
+    if not win or win.get("stale") or win.get("kind") != "long":
+        return None
+    provider = win.get("provider")
+    if not provider or provider == "claude":
+        return None
+    resets_at = win.get("resets_at")
+    if isinstance(resets_at, (int, float)) and resets_at <= now:
+        return None
+    rate = win.get("usd_per_point")
+    if not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0:
+        return None
+    return {"bucket": hero, "provider": provider, "usd_per_point": float(rate)}
 
 
 def _oauth_row(conn) -> dict | None:
@@ -73,17 +109,6 @@ def _oauth_row(conn) -> dict | None:
     except (TypeError, ValueError):
         return None
     return stored if isinstance(stored, dict) else None
-
-
-def _hero_key(scope, conn) -> str | None:
-    """Bucket key of the /api/runway hero window when it is a Claude 7-day
-    window (seven_day or scoped:*), else None."""
-    from .runway import build_runway  # runway imports the api module
-    hero = build_runway(scope, conn).get("binding") or ""
-    provider, _, key = hero.partition(":")
-    if provider != "claude" or not (key == "seven_day" or key.startswith("scoped:")):
-        return None
-    return key
 
 
 def _binding_bucket(conn, usage, observed, source, now, hero_key):

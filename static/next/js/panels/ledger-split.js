@@ -4,7 +4,8 @@
 import { h, patch, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { derive, matched, peakParallel, filterSets } from './ledger-model.js';
-import { providerGroup, groupRank, GROUP_COLOR } from './ledger-colors.js';
+import { providerGroup, groupRank, groupColor } from './ledger-colors.js';
+import { onThemeChange } from '../palette.js';
 import { colorsFor, swatch, spark, money, pct0, tokens, plural, ledgerWait, ledgerStatus } from './ledger-kit.js';
 
 const EDGE_DAYS = 5;
@@ -75,10 +76,9 @@ export default {
     const body = h('div');
     el.append(head.el, body);
     let seen = null, seenStatus = null;
-    return {
-      update(s) {
+    function render(s, force = false) {
         const d = derive(s, ctx.now());
-        if (d === seen && ledgerStatus(s) === seenStatus) return;
+        if (!force && d === seen && ledgerStatus(s) === seenStatus) return;
         seen = d; seenStatus = ledgerStatus(s);
         if (!d.hasData) { patch(body, ledgerWait(s)); return; }
         const t = totals(d), c = colorsFor(d);
@@ -96,15 +96,19 @@ export default {
           h('div', { class: 'ws-legend' }, h('span', null, 'Orchestrators ', h('b', null, money(t.orch))), h('span', null, 'Subagents ', h('b', null, money(t.sub)))),
           h('p', { class: 'panel-sub ws-note' }, `${plural(t.runs, 'subagent run')} in ${plural(t.sessions, 'session')}. Peak fan-out: ${t.peak} at once.`),
           h('div', { class: 'ws-sec' }, h('div', { class: 'kicker ws-k' }, 'By provider'),
-            prov.map(([g, v]) => h('div', { class: 'ws-prov' }, h('b', null, g),
-              h('span', { class: 'pbar' }, h('i', { style: { width: `${tot ? Math.max(0.5, (v / tot) * 100) : 0}%`, background: GROUP_COLOR[g] || GROUP_COLOR.Other } })),
+            prov.map(([g, v]) => h('div', { class: 'ws-prov', 'data-key': g }, h('b', null, g),
+              h('span', { class: 'pbar' }, h('i', { style: { width: `${tot ? Math.max(0.5, (v / tot) * 100) : 0}%`, background: groupColor(g) } })),
               h('span', { class: 'ws-num' }, money(v))))),
           h('div', { class: 'ws-sec' }, shiftBlock(d, c)),
           h('div', { class: 'ws-sec ws-facts' },
             h('div', { class: 'ws-fact' }, h('div', { class: 'ws-fv' }, t.prompts ? money(tot / t.prompts) : f.DASH), h('div', { class: 'ws-fk' }, 'per prompt')),
             h('div', { class: 'ws-fact', title: tokNote }, h('div', { class: 'ws-fv' }, !modelFiltered && t.inTok ? pct0(t.cr / t.inTok) : f.DASH), h('div', { class: 'ws-fk' }, 'input from cache')),
             h('div', { class: 'ws-fact', title: tokNote }, h('div', { class: 'ws-fv' }, !modelFiltered && t.tokSessions ? tokens(t.out) : f.DASH), h('div', { class: 'ws-fk' }, 'tokens written'))));
-      },
+    }
+    const unsubTheme = onThemeChange(() => render(ctx.store.get(), true));
+    return {
+      update(s) { render(s, false); },
+      destroy() { unsubTheme(); },
     };
   },
 };

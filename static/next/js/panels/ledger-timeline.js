@@ -6,10 +6,10 @@
 import { h, patch, setText, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { derive, matched, dayStart, sessionName, projectLabel, DAY_S } from './ledger-model.js';
+import { onThemeChange, themeColors } from '../palette.js';
 import { colorsFor, svg, tooltip, tipRow, money, plural, openSession, keepFocus, dayLabel, ledgerWait, ledgerStatus } from './ledger-kit.js';
 
 const H = 3600, ROW = 30, AX = 30, PAD = 6, MAX_THREADS = 4, MAX_ROWS = 8;
-const INK = '#161616', MUTED = '#5d5950', PAPER_2 = '#e8e1d2', RED = '#d2342a', HAIR = 'rgba(22,22,22,.14)';
 const dateFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
 const hourFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric' });
 
@@ -47,8 +47,8 @@ function sessionG(p, top, ctx) {
   const g = svg('g', { class: `tl-sess${p.ok ? '' : ' is-dim'}${ctx.sel === s.id ? ' is-sel' : ''}`, 'data-sid': s.id, 'data-key': s.id,
     tabindex: p.ok && ctx.tabStop === s.id ? 0 : -1, role: 'button', 'aria-hidden': p.ok ? null : 'true',
     'aria-label': `${sessionName(s)}, ${s.machine}, ${money(p.total)}, ${plural(s.runs.length, 'subagent')}` });
-  g.append(svg('rect', { class: 's-bar', x: p.x0, y: base - hgt, width: w, height: hgt, fill: col.fill, stroke: w > 5 ? INK : null, 'stroke-width': w > 5 ? 1 : null }));
-  if (s.live) g.append(svg('rect', { class: 'live-cap', x: p.x1 - 2, y: base - hgt - 3, width: 4, height: hgt + 6, fill: RED }));
+  g.append(svg('rect', { class: 's-bar', x: p.x0, y: base - hgt, width: w, height: hgt, fill: col.fill, stroke: w > 5 ? ctx.tc.ruleInk : null, 'stroke-width': w > 5 ? 1 : null }));
+  if (s.live) g.append(svg('rect', { class: 'live-cap', x: p.x1 - 2, y: base - hgt - 3, width: 4, height: hgt + 6, fill: ctx.tc.red }));
   if (ctx.threads) {
     // Parallel runs stack (up to 4 lines), so a fan-out reads as a comb.
     const lanes = [];
@@ -66,7 +66,7 @@ function sessionG(p, top, ctx) {
   return g;
 }
 
-function axis(g, d, H_) {
+function axis(g, d, H_, tc) {
   const out = [];
   const { from, to, spanD } = g;
   const pxDay = g.W / spanD;
@@ -75,8 +75,8 @@ function axis(g, d, H_) {
   let i = 0;
   for (let t = dayStart(from); t < to; t = dayStart(t, 1), i += 1) {
     const nx0 = g.x(Math.max(from, t)), nx1 = g.x(Math.min(to, t + 7 * H));
-    if (nx1 > nx0) out.push(svg('rect', { x: nx0, y: AX, width: nx1 - nx0, height: H_ - AX, fill: PAPER_2, opacity: 0.8 }));
-    if (t > from) out.push(svg('line', { x1: g.x(t), x2: g.x(t), y1: AX - 8, y2: H_, stroke: INK, 'stroke-width': 1.5, opacity: 0.5 }));
+    if (nx1 > nx0) out.push(svg('rect', { x: nx0, y: AX, width: nx1 - nx0, height: H_ - AX, fill: tc.paper2, opacity: 0.8 }));
+    if (t > from) out.push(svg('line', { x1: g.x(t), x2: g.x(t), y1: AX - 8, y2: H_, stroke: tc.ink, 'stroke-width': 1.5, opacity: 0.5 }));
     if (spanD > 1.2 && i % every === 0 && t + 3 * H < to) {
       const label = (pxDay < 80 ? dateFmt.format(new Date(t * 1000)) : dayLabel(t)).toUpperCase();
       const lx = Math.max(g.x(t), 2) + 6;
@@ -88,7 +88,7 @@ function axis(g, d, H_) {
     for (let hr = 0; hr <= 24; hr += step) {
       const t = dayStart(from) + hr * H;
       if (t < from || t > to - 20 * 60) continue;
-      out.push(svg('line', { x1: g.x(t), x2: g.x(t), y1: AX - 6, y2: H_, stroke: HAIR }));
+      out.push(svg('line', { x1: g.x(t), x2: g.x(t), y1: AX - 6, y2: H_, stroke: tc.hair }));
       out.push(svg('text', { x: g.x(t) + 4, y: AX - 10, class: 'tl-hour', text: hourFmt.format(new Date(t * 1000)) }));
     }
   }
@@ -154,7 +154,8 @@ export default {
       if (!order.includes(tabStop)) tabStop = order.includes(s.ledgerDrawer) ? s.ledgerDrawer : (order[0] || null);
       const body = [], laneEls = [h('div', { class: 'tl-axis-spacer' })];
       let y = AX, shown = 0, runs = 0;
-      const cctx = { c, costMax, labelOf, threads, g, sel: s.ledgerDrawer, tabStop };
+      const tc = themeColors();
+      const cctx = { c, tc, costMax, labelOf, threads, g, sel: s.ledgerDrawer, tabStop };
       for (const [name, m] of lanesSorted) {
         const list = m.list;
         const { rows, place } = packLane(list, g, labelOf);
@@ -164,17 +165,17 @@ export default {
           if (p.ok) { laneN += 1; shown += 1; laneCost += p.total; runs += p.s.runs.length; }
           body.push(sessionG(p, y + PAD + p.r * ROW, cctx));
         }
-        body.push(svg('line', { x1: 0, x2: g.W, y1: y + laneH, y2: y + laneH, stroke: HAIR }));
+        body.push(svg('line', { x1: 0, x2: g.W, y1: y + laneH, y2: y + laneH, stroke: tc.hair }));
         laneEls.push(h('div', { class: 'tl-lane', 'data-key': name, style: { height: `${laneH}px` } }, h('b', { title: name }, name),
           laneN ? [h('span', null, plural(laneN, 'session')), h('span', null, `≈${money(laneCost)}`)] : h('span', null, 'no match')));
         y += laneH;
       }
       const H_ = y;
-      const nowEls = d.range.open ? [svg('line', { x1: g.x(d.now), x2: g.x(d.now), y1: AX - 6, y2: H_, stroke: RED, 'stroke-width': 3 }),
-        svg('rect', { x: g.x(d.now) - 17, y: AX - 25, width: 34, height: 16, fill: RED }),
+      const nowEls = d.range.open ? [svg('line', { x1: g.x(d.now), x2: g.x(d.now), y1: AX - 6, y2: H_, stroke: tc.red, 'stroke-width': 3 }),
+        svg('rect', { x: g.x(d.now) - 17, y: AX - 25, width: 34, height: 16, fill: tc.redBg }),
         svg('text', { x: g.x(d.now), y: AX - 13, 'text-anchor': 'middle', class: 'tl-now', text: 'NOW' })] : [];
       keepFocus(scroll, () => patch(scroll, svg('svg', { width: g.W, height: H_, viewBox: `0 0 ${g.W} ${H_}`, role: 'group', 'aria-label': 'Sessions by machine over time' },
-        ...axis(g, d, H_), svg('line', { x1: 0, x2: g.W, y1: AX, y2: AX, stroke: INK, 'stroke-width': 2 }), ...nowEls, ...body)));
+        ...axis(g, d, H_, tc), svg('line', { x1: 0, x2: g.W, y1: AX, y2: AX, stroke: tc.ruleInk, 'stroke-width': 2 }), ...nowEls, ...body)));
       patch(lanes, laneEls);
       const filtered = d.ui.filters.length > 0;
       setText(sub, `${plural(shown, 'session')} · ${plural(runs, 'subagent run')}${threads ? '' : ' · zoom in to see subagent lines'}${filtered ? ' · the rest are faded' : ''}`);
@@ -235,15 +236,20 @@ export default {
       ev.preventDefault();
       if (j !== i) moveTo(order[j]);
     });
-    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => render(false)) : null;
+    let resizeRaf = 0;
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      cancelAnimationFrame(resizeRaf);
+      resizeRaf = requestAnimationFrame(() => render(false));
+    }) : null;
     if (ro) ro.observe(el);
+    const unsubTheme = onThemeChange(() => render(true));
 
     return {
       update(s) {
         render(false);
         if (s.ledgerDrawer !== lastSel) { lastSel = s.ledgerDrawer; markSel(lastSel); }
       },
-      destroy() { if (ro) ro.disconnect(); tip.destroy(); },
+      destroy() { unsubTheme(); cancelAnimationFrame(resizeRaf); if (ro) ro.disconnect(); tip.destroy(); },
     };
   },
 };

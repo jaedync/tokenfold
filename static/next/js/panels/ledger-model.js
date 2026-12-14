@@ -113,7 +113,7 @@ export function normalize(data) {
   return out;
 }
 
-export const clientName = (c) => ({ 'claude-code': 'Claude Code', 'pi-agent': 'Pi' }[c] || c || '');
+export const clientName = (c) => ({ 'claude-code': 'Claude Code', 'pi-agent': 'Pi', antigravity: 'Antigravity' }[c] || c || '');
 // A session started in the home folder reports the project "~", which names
 // nothing; such a session (and one with no project) takes its client's name.
 export const HOME_PROJECT = '~';

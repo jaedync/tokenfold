@@ -23,6 +23,7 @@ from .db import read_conn
 from .month_trajectory import month_points, month_split
 from .monthly_budget import monthly_budget_block
 from .provider_usage import provider_usage_block
+from .providers import window_id_pattern
 from .runway_history import claude_trajectory, window_history
 from .runway_rules import binding, verdict, waitable
 from .runway_windows import (budget_block, claude_windows, month_window,
@@ -30,8 +31,7 @@ from .runway_windows import (budget_block, claude_windows, month_window,
 
 router = APIRouter()
 
-_WINDOW_ID_RE = re.compile(
-    r"^(claude|codex|opencode-go|antigravity-(?:gemini|claude-gpt)):[a-z0-9_:\-]{1,64}$")
+_WINDOW_ID_RE = window_id_pattern()
 _BUCKET_RE = re.compile(r"^[a-z0-9_:]{1,64}$")
 
 

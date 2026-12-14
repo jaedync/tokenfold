@@ -25,6 +25,7 @@ from .ingest import _pi_namespace
 from .pricing import (REPORTED_COST_SUM_SQL, compute_cost,
                       display_model_for_row, effective_geo, era_boundaries,
                       reported_cost)
+from .providers import quota_provider_for_event
 
 # Pi sessions are looked up among those with a billable row this recently.
 # agent_state forgets a session 10 min (2 h when waiting) after its last
@@ -212,6 +213,7 @@ def session_rollups(conn, event_ids, now: float, scope: str) -> dict[str, dict]:
     for r in conn.execute(_rollup_sql(len(ids), bounds), params):
         agg = out.setdefault(r["session_id"], {
             "cost": 0.0, "cost_recent": 0.0, "anthropic_recent": 0.0,
+            "provider_recent": {},
             "first_ts": r["first_ts"], "last_ts": r["last_ts"],
             "enterprise": False, "_newest": (-1, 0.0), "client": None,
             "model": None, "provider": None, "agent_name": None})
@@ -221,6 +223,9 @@ def session_rollups(conn, event_ids, now: float, scope: str) -> dict[str, dict]:
             agg["cost_recent"] += cost
             if _is_anthropic(r):
                 agg["anthropic_recent"] += cost
+            qp = quota_provider_for_event(r["source_client"], r["provider"])
+            if qp:
+                agg["provider_recent"][qp] = agg["provider_recent"].get(qp, 0.0) + cost
         agg["first_ts"] = min(agg["first_ts"], r["first_ts"])
         agg["last_ts"] = max(agg["last_ts"], r["last_ts"])
         agg["enterprise"] = agg["enterprise"] or bool(r["is_ent"])

@@ -6,7 +6,7 @@ import * as f from '../format.js';
 import { dataOf, nowFrom } from '../select.js';
 import { changed } from './history-common.js';
 import { feedLine, staleNote, stateLine } from '../panel.js';
-import { familyColor, familyOf } from '../palette.js';
+import { modelColor } from '../palette.js';
 
 export const PERIODS = [['recent', '14 days'], ['all', 'All time']];
 const TOP = 6;
@@ -66,7 +66,7 @@ function view(list) {
       h('div', null, h('div', { class: 'kicker' }, 'Water'), h('div', { class: 'en-v' }, approx(), wv, h('small', null, wu)))),
     cmp.length ? h('p', { class: 'en-cmp' }, 'About the water of ', cmp.map((c, i) => [i ? ', ' : '', h('b', null, `${c.n >= 10 ? Math.round(c.n) : c.n.toFixed(1)} ${c.name}`)]), '.') : null,
     h('ul', { class: 'en-list', 'aria-label': 'Energy by model' }, top.map((m) => h('li', { 'data-key': m.model },
-      h('span', { class: 'swatch', style: { background: familyColor(familyOf(m.model)) } }),
+      h('span', { class: 'swatch', style: { background: modelColor(m.model) } }),
       h('span', { class: 'en-n', title: m.model }, m.model),
       h('span', { class: 'en-b' }, h('i', { style: { width: `${m.wh / max * 100}%` } })),
       h('span', { class: 'en-x' }, energyText(m.wh).join(' ')))),

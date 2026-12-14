@@ -78,7 +78,7 @@ export default {
   mount(el, ctx) {
     const head = panelHead('Value');
     el.setAttribute('aria-labelledby', head.id);
-    const lead = h('p', { class: 'panel-sub hl-lead' }, 'What your use would cost at API list prices, per month. Save your plan price to compare the two. The price stays in this browser.');
+    const lead = h('p', { class: 'panel-sub hl-lead' }, 'What your use across all plans would cost at API list prices, per month. Save your combined monthly plan price to compare the two. The price stays in this browser.');
     const state = h('div');
     const body = h('div', { class: 'v-body' });
     const input = h('input', { type: 'number', id: 'v-price', min: '1', max: '100000', step: '1', inputmode: 'decimal', placeholder: 'e.g. 200' });

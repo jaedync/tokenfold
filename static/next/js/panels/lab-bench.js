@@ -5,7 +5,7 @@ import { h, patch, approx, panelHead, segmented } from '../dom.js';
 import * as f from '../format.js';
 import { dataOf, nowFrom } from '../select.js';
 import { feedLine, staleNote, stateLine } from '../panel.js';
-import { familyColor, familyOf } from '../palette.js';
+import { modelColor } from '../palette.js';
 import { PERIODS } from './lab-energy.js';
 import { API_NOTE, changed } from './history-common.js';
 
@@ -18,7 +18,7 @@ function benchBlock(bench) {
   return [
     h('div', { class: 'bn-keys' }, BENCH.map(([name, c]) => h('span', null, h('i', { style: { background: c } }), name))),
     h('ul', { class: 'bn-list' }, models.map((m) => h('li', { 'data-key': m },
-      h('div', { class: 'bn-m' }, h('span', { class: 'swatch', style: { background: familyColor(familyOf(m)) } }), m),
+      h('div', { class: 'bn-m' }, h('span', { class: 'swatch', style: { background: modelColor(m) } }), m),
       BENCH.map(([name, c]) => {
         const v = bench[m][name];
         return f.missing(v) ? null : h('div', { class: 'bn-row', title: `${m} · ${name} ${v}%` },
@@ -41,7 +41,7 @@ function hourBlock(stats, period) {
     h('thead', null, h('tr', null, h('th', { scope: 'col' }, 'Model'), h('th', { scope: 'col' }, h('span', { class: 'sr-only' }, 'Bar')),
       h('th', { class: 'r', scope: 'col' }, '$ per active h'), h('th', { class: 'r', scope: 'col' }, 'Output tok/s'), h('th', { class: 'r hr-act', scope: 'col' }, 'Active'))),
     h('tbody', null, list.map((m) => h('tr', { 'data-key': m.model },
-      h('th', { scope: 'row', title: m.model }, h('span', { class: 'swatch', style: { background: familyColor(familyOf(m.model)) } }), m.model),
+      h('th', { scope: 'row', title: m.model }, h('span', { class: 'swatch', style: { background: modelColor(m.model) } }), m.model),
       h('td', { class: 'hr-bar' }, h('i', { style: { width: `${m[cph] / max * 100}%` } })),
       h('td', { class: 'r strong' }, approx(), f.usd(m[cph], { cents: true })),
       h('td', { class: 'r' }, f.missing(m[tps]) ? f.DASH : f.fixed(m[tps], 0)),
@@ -63,7 +63,7 @@ export default {
     el.append(head.el, state, h('div', { class: 'bh-body' },
       h('section', { class: 'bh-col', 'aria-label': 'Benchmarks' },
         h('h3', { class: 'kicker sub-k' }, 'Published benchmarks'),
-        h('p', { class: 'panel-sub bh-lead' }, 'Scores that Anthropic publishes for each model. This is reference data, not your use.'),
+        h('p', { class: 'panel-sub bh-lead' }, 'Published reference scores per model. This is reference data, not your use.'),
         bench),
       h('section', { class: 'bh-col', 'aria-label': 'Cost per active hour' },
         h('h3', { class: 'kicker sub-k' }, 'Cost per active hour'),

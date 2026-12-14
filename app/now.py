@@ -30,6 +30,7 @@ from .config import TZ_NAME
 from .cost_windows import compute_window_cost
 from .db import read_conn
 from .pricing import display_model, display_model_for_row
+from .providers import model_family, provider_id
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -83,23 +84,47 @@ def _merge_rollups(rolls: list[dict]) -> dict | None:
     if not rolls:
         return None
     newest = max(rolls, key=lambda r: r["last_ts"])
+    provider_recent: dict[str, float] = {}
+    for r in rolls:
+        for k, v in (r.get("provider_recent") or {}).items():
+            provider_recent[k] = provider_recent.get(k, 0.0) + v
     return {**newest,
             "cost": sum(r["cost"] for r in rolls),
             "cost_recent": sum(r["cost_recent"] for r in rolls),
             "anthropic_recent": sum(r["anthropic_recent"] for r in rolls),
+            "provider_recent": provider_recent,
             "first_ts": min(r["first_ts"] for r in rolls),
             "enterprise": any(r["enterprise"] for r in rolls)}
 
 
+def _session_provider(raw: str, agg: dict | None) -> str | None:
+    """Canonical provider id for a live session (from events or hook model)."""
+    if agg and agg.get("provider"):
+        return provider_id(agg["provider"])
+    if agg and agg.get("client") == "antigravity":
+        return "antigravity"
+    if raw and "/" in raw:
+        return provider_id(raw.split("/", 1)[0])
+    if (agg and agg.get("client") == "claude-code") or raw.startswith("claude"):
+        return "anthropic"
+    return None
+
+
 def _session_row(sid, s, agg, title, rate, now):
     raw = s.get("model") or ""
+    provider = _session_provider(raw, agg)
     if agg:
         burn = burn_rate(agg["cost_recent"], agg["first_ts"], now)
         model = (model_display(raw) if raw else
                  model_display(agg["model"], agg["provider"], agg["client"]))
         share = None
         if rate and rate.get("usd_per_point"):
-            share = burn_rate(agg["anthropic_recent"], agg["first_ts"], now) / rate["usd_per_point"]
+            rate_provider = rate.get("provider") or "claude"
+            if rate_provider == "claude":
+                recent = agg["anthropic_recent"]
+            else:
+                recent = (agg.get("provider_recent") or {}).get(rate_provider, 0.0)
+            share = burn_rate(recent, agg["first_ts"], now) / rate["usd_per_point"]
     else:
         burn = share = None
         model = model_display(raw)
@@ -112,7 +137,8 @@ def _session_row(sid, s, agg, title, rate, now):
         "state_since": s.get("state_since"),
         "waiting_reason": s.get("waiting_reason"),
         "model": model,
-        "family": agent_state._family(raw or (agg or {}).get("model") or ""),
+        "family": model_family(raw or (agg or {}).get("model") or "", provider),
+        "provider": provider,
         "client": agg["client"] if agg else infer_client(raw),
         "subagents": s.get("fanout", 0),
         "cost_usd": agg["cost"] if agg else None,

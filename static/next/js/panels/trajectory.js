@@ -9,10 +9,9 @@ import { h, patch, setText, segmented, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { bindingWindow, dataOf, nowFrom } from '../select.js';
 import { feedLine } from '../panel.js';
+import { onThemeChange, themeColors } from '../palette.js';
 import { modelColors } from './ledger-colors.js';
 
-const INK = '#161616', BLUE = '#1d4f91', BLUE_TINT = '#cdd8e8', RED = '#d2342a', RED_INK = '#b3261e';
-const PAPER = '#f3eee3', PAPER_2 = '#e8e1d2', MUTED = '#5d5950', GRID = 'rgba(22,22,22,.12)';
 const FONT = '600 11px "DM Sans", system-ui, sans-serif';
 const BOLD = '800 11px "DM Sans", sans-serif';
 const H = 3600, D = 86400;
@@ -231,24 +230,26 @@ export default {
 
     function drawFuture(u) {
       if (!m) return;
+      const tc = themeColors();
       const c = u.ctx, { top, height } = u.bbox;
       const a = Math.max(X(u, m.now), u.bbox.left);
-      c.save(); c.fillStyle = PAPER_2; c.fillRect(a, top, u.bbox.left + u.bbox.width - a, height); c.restore();
+      c.save(); c.fillStyle = tc.paper2; c.fillRect(a, top, u.bbox.left + u.bbox.width - a, height); c.restore();
     }
 
     // Diagonal hatch for billed spend that no session record explains. Made
-    // once for each pixel ratio, not at each draw.
+    // once for each pixel ratio and theme, not at each draw.
     let hatchFor = null;
     function hatch(c) {
-      if (hatchFor && hatchFor.ratio === uPlot.pxRatio) return hatchFor.pattern;
+      const tc = themeColors();
+      if (hatchFor && hatchFor.ratio === uPlot.pxRatio && hatchFor.paper === tc.paper && hatchFor.muted === tc.muted) return hatchFor.pattern;
       const size = Math.max(4, Math.round(px(6)));
       const tile = document.createElement('canvas');
       tile.width = tile.height = size;
       const g = tile.getContext('2d');
-      g.fillStyle = PAPER; g.fillRect(0, 0, size, size);
-      g.strokeStyle = MUTED; g.lineWidth = px(1);
+      g.fillStyle = tc.paper; g.fillRect(0, 0, size, size);
+      g.strokeStyle = tc.muted; g.lineWidth = px(1);
       g.beginPath(); g.moveTo(0, size); g.lineTo(size, 0); g.stroke();
-      hatchFor = { ratio: uPlot.pxRatio, pattern: c.createPattern(tile, 'repeat') };
+      hatchFor = { ratio: uPlot.pxRatio, paper: tc.paper, muted: tc.muted, pattern: c.createPattern(tile, 'repeat') };
       return hatchFor.pattern;
     }
     const layerFill = (c, l) => (l.unrecorded ? hatch(c) : colors.color(l.name).fill);
@@ -281,50 +282,52 @@ export default {
     }
 
     function drawForecast(u, c, nx) {
+      const tc = themeColors();
       const w = m.w, right = u.bbox.left + u.bbox.width;
-      clipped(c, u, () => line(c, nx, Yraw(u, m.cur), X(u, w.resets_at), Yraw(u, m.projected), RED, 3, [7, 5]));
+      clipped(c, u, () => line(c, nx, Yraw(u, m.cur), X(u, w.resets_at), Yraw(u, m.projected), tc.red, 3, [7, 5]));
       if (!m.cut) {
         const ex = X(u, m.x1), ey = Y(u, m.projected);
-        c.fillStyle = RED; c.fillRect(ex - px(4), ey - px(4), px(8), px(8));
-        label(c, forecastLabel(m), ex + px(8), ey + px(m.projected > 97 ? 14 : 4), RED_INK, 'left', BIG);
+        c.fillStyle = tc.red; c.fillRect(ex - px(4), ey - px(4), px(8), px(8));
+        label(c, forecastLabel(m), ex + px(8), ey + px(m.projected > 97 ? 14 : 4), tc.redInk, 'left', BIG);
         return;
       }
       // The frame ends before the reset: say where the line goes.
       const ve = along(m.now, m.cur, w.resets_at, m.projected, m.x1);
       const ey = Y(u, Math.max(m.yMin, ve));
-      label(c, forecastLabel(m), right + px(6), ey + px(5), RED_INK, 'left', BIG);
-      label(c, 'at reset', right + px(6), ey + px(19), RED_INK, 'left', BOLD);
+      label(c, forecastLabel(m), right + px(6), ey + px(5), tc.redInk, 'left', BIG);
+      label(c, 'at reset', right + px(6), ey + px(19), tc.redInk, 'left', BOLD);
     }
 
     function drawOverlays(u) {
       if (!m) return;
+      const tc = themeColors();
       const c = u.ctx, { top, left, width, height } = u.bbox;
       const bottom = top + height, right = left + width, nx = X(u, m.now);
       const w = m.w, limitIn = m.yMax >= 100;
-      if (!m.month && m.knownStart) clipped(c, u, () => line(c, X(u, w.window_start), Yraw(u, 0), X(u, w.resets_at), Yraw(u, 100), INK, 1.6, [6, 5]));
+      if (!m.month && m.knownStart) clipped(c, u, () => line(c, X(u, w.window_start), Yraw(u, 0), X(u, w.resets_at), Yraw(u, 100), tc.ink, 1.6, [6, 5]));
       if (limitIn) {
-        line(c, left, Y(u, 100), right, Y(u, 100), INK, 3, []);
-        label(c, m.month ? 'BUDGET' : 'LIMIT', left + px(4), Y(u, 100) - px(6), INK, 'left', BOLD);
+        line(c, left, Y(u, 100), right, Y(u, 100), tc.ink, 3, []);
+        label(c, m.month ? 'BUDGET' : 'LIMIT', left + px(4), Y(u, 100) - px(6), tc.ink, 'left', BOLD);
       }
       const hasCur = !f.missing(m.cur);
       if (hasCur && !f.missing(m.projected)) drawForecast(u, c, nx);
       const hit = !f.missing(m.tight) ? m.tight : (!f.missing(m.reaches) && m.reaches < w.resets_at ? m.reaches : null);
       if (hasCur && hit !== null && limitIn) {
         const hx = X(u, hit), hy = Y(u, 100);
-        if (!f.missing(m.tight)) clipped(c, u, () => line(c, nx, Yraw(u, m.cur), hx, hy, RED_INK, 2, [2, 4]));
+        if (!f.missing(m.tight)) clipped(c, u, () => line(c, nx, Yraw(u, m.cur), hx, hy, tc.redInk, 2, [2, 4]));
         if (hit <= m.x1) {
           c.save(); c.beginPath(); c.arc(hx, hy, px(5), 0, Math.PI * 2);
-          c.fillStyle = PAPER; c.fill(); c.lineWidth = px(2.5); c.strokeStyle = RED_INK; c.stroke(); c.restore();
-          label(c, f.when(hit, m.now), hx, hy - px(9), RED_INK, 'center', BOLD);
+          c.fillStyle = tc.paper; c.fill(); c.lineWidth = px(2.5); c.strokeStyle = tc.redInk; c.stroke(); c.restore();
+          label(c, f.when(hit, m.now), hx, hy - px(9), tc.redInk, 'center', BOLD);
         }
       }
-      c.fillStyle = BLUE;
+      c.fillStyle = tc.blue;
       for (const r of m.resets) c.fillRect(X(u, r) - px(1.5), bottom - px(12), px(3), px(12));
-      line(c, nx, top - px(6), nx, bottom, INK, 2, []);
-      if (hasCur) { c.fillStyle = INK; c.fillRect(nx - px(5), Y(u, m.cur) - px(5), px(10), px(10)); }
-      label(c, 'NOW', nx - px(6), bottom + px(18), INK, 'right', BOLD);
+      line(c, nx, top - px(6), nx, bottom, tc.ink, 2, []);
+      if (hasCur) { c.fillStyle = tc.ink; c.fillRect(nx - px(5), Y(u, m.cur) - px(5), px(10), px(10)); }
+      label(c, 'NOW', nx - px(6), bottom + px(18), tc.ink, 'right', BOLD);
       const end = m.month ? f.dateShort(m.x1 - 1) : m.cut ? f.clock(m.x1) : 'reset';
-      if (width > px(320)) label(c, end, right, bottom + px(18), MUTED, 'right');
+      if (width > px(320)) label(c, end, right, bottom + px(18), tc.muted, 'right');
     }
 
     const money = (v) => (m.budget ? f.usd(v / 100 * m.budget, { cents: false }) : `${v.toFixed(1)}%`);
@@ -365,13 +368,13 @@ export default {
       padding: [18, () => labelRoom(m), 0, 0],
       legend: { show: false },
       select: { show: false },
-      cursor: { y: false, drag: { x: false, y: false }, points: { size: 9, fill: BLUE, stroke: PAPER, width: 2 } },
+      cursor: { y: false, drag: { x: false, y: false }, points: { size: 9, fill: () => themeColors().blue, stroke: () => themeColors().paper, width: 2 } },
       scales: {
         x: { time: true, range: () => (m ? [m.x0, m.x1] : [0, 1]) },
         y: { range: () => (m ? [m.yMin, m.yMax] : [0, 100]) },
       },
       axes: [
-        { stroke: MUTED, font: FONT, size: 30, gap: 6, ticks: { show: false }, grid: { stroke: GRID, width: 1 },
+        { stroke: () => themeColors().muted, font: FONT, size: 30, gap: 6, ticks: { show: false }, grid: { stroke: () => themeColors().grid, width: 1 },
           splits: (u) => (m ? xSplits(m, u.bbox.width / uPlot.pxRatio) : []),
           values: (u, splits) => splits.map((t) => {
             // Keep clear of the NOW and end labels, which the draw hook paints.
@@ -379,13 +382,17 @@ export default {
             if (!m || Math.abs(x - u.valToPos(m.now, 'x')) < 56 || Math.abs(x - u.valToPos(m.x1, 'x')) < (m.cut ? 76 : 44)) return '';
             return xLabel(m, t, u.bbox.width / uPlot.pxRatio);
           }) },
-        { stroke: MUTED, font: FONT, size: 46, gap: 6, ticks: { show: false }, grid: { stroke: GRID, width: 1 },
+        { stroke: () => themeColors().muted, font: FONT, size: 46, gap: 6, ticks: { show: false }, grid: { stroke: () => themeColors().grid, width: 1 },
           splits: () => (m ? ySplits(m) : [0, 100]), values: (u, splits) => splits.map((v) => (m ? m.yFmt(v) : '')) },
       ],
       // With a model split the layers fill the area (drawLayers), not the series.
-      series: [{}, { stroke: INK, width: 2.6, fill: () => (m && m.layers ? null : BLUE_TINT), points: { show: false }, spanGaps: true }],
+      series: [{}, { stroke: () => themeColors().ink, width: 2.6, fill: () => (m && m.layers ? null : themeColors().blueTint), points: { show: false }, spanGaps: true }],
       hooks: { drawClear: [drawFuture], drawAxes: [drawLayers], draw: [drawOverlays], setCursor: [onCursor] },
     }, [[], []], host);
+    const unsubTheme = onThemeChange(() => {
+      hatchFor = null;
+      if (lastState && m) { chrome(); redraw(true); }
+    });
     const resize = new ResizeObserver(() => {
       if (host.clientWidth > 0) plot.setSize({ width: host.clientWidth, height: host.clientHeight });
     });
@@ -469,6 +476,6 @@ export default {
       redraw(false);
     }
 
-    return { update, destroy: () => { resize.disconnect(); plot.destroy(); } };
+    return { update, destroy: () => { unsubTheme(); resize.disconnect(); plot.destroy(); } };
   },
 };

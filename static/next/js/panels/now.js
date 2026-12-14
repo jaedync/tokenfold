@@ -27,7 +27,7 @@ function row(x, now, flash) {
   return h('li', { class: `row${flash ? ' flash' : ''}`, 'data-state': x.state, 'data-id': x.id, 'data-key': x.id, title: x.title || null },
     h('span', { class: 'rbar' }),
     h('span', { class: 'r-id' }, h('span', { class: 'r-mach' }, x.machine), h('span', { class: 'r-proj' }, x.project || '')),
-    h('span', { class: 'r-model' }, h('span', { class: 'swatch', style: { background: familyColor(x.family) } }), x.model || f.DASH),
+    h('span', { class: 'r-model' }, h('span', { class: 'swatch', style: { background: familyColor(x.family, x.model, x.provider) } }), x.model || f.DASH),
     h('span', { class: 'r-state' }, h('span', { class: chipCls }, chipText), h('span', { class: 'r-why' }, why)),
     h('span', { class: 'r-cost' }, approx(), cost,
       h('small', null, x.state === 'working' && x.burn_usd_per_h ? `≈${f.usd(x.burn_usd_per_h, { cents: false })}/h` : 'this session')),
