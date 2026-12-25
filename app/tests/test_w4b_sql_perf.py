@@ -63,11 +63,50 @@ class RateLimitsPerfTest(TempDBTestCase):
             total = api._active_seconds(rconn, cfg.PERSONAL_PRED, self.now - 3600, self.now)
             rconn.set_trace_callback(None)
             self.assertAlmostEqual(total, 160.0, places=6)
-            self.assertEqual(len(traced), 1)
-            plan = " ".join(r[3] for r in rconn.execute("EXPLAIN QUERY PLAN " + traced[0]))
+            events_sqls = [q for q in traced if "FROM events" in q]
+            self.assertEqual(len(events_sqls), 1)
+            plan = " ".join(r[3] for r in rconn.execute("EXPLAIN QUERY PLAN " + events_sqls[0]))
             self.assertIn("idx_events_main_activity_ts", plan)
             self.assertNotIn("ANY(session_id)", plan)
             self.assertNotIn("TEMP B-TREE", plan)
+
+        # M3 regression: dropping the index must fall back cleanly instead of OperationalError.
+        with db.write_txn() as conn:
+            conn.execute("DROP INDEX idx_events_main_activity_ts")
+        with db.read_conn() as rconn:
+            fallback_total = api._active_seconds(rconn, cfg.PERSONAL_PRED, self.now - 3600, self.now)
+            self.assertAlmostEqual(fallback_total, 160.0, places=6)
+
+    def test_start_cache_deduplicates_sub_minute_resets_at(self):
+        """M1 regression: _oauth_snapshot scrubs resets_at to whole minutes while
+        _attach_quota_blocks reads raw resets_at with seconds; start_cache must
+        floor resets_epoch so _bucket_window_start runs once per bucket."""
+        from unittest.mock import patch
+        reset_7d = self.now + 3 * 86400 + 37.412
+        reset_5h = self.now + 2 * 3600 + 19.25
+        oauth = {
+            "source": "managed",
+            "observed_at_epoch": self.now,
+            "updated_at": _iso(self.now),
+            "data": {
+                "seven_day": {"utilization": 40.0, "resets_at": _iso(reset_7d)},
+                "five_hour": {"utilization": 20.0, "resets_at": _iso(reset_5h)},
+                "seven_day_opus": {"utilization": 30.0, "resets_at": _iso(reset_7d)},
+            },
+        }
+        with db.write_txn() as conn:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('oauth_usage', ?)",
+                         (json.dumps(oauth),))
+        calls = []
+        orig = api._bucket_window_start
+        def spy(*a, **k):
+            calls.append(a[1])
+            return orig(*a, **k)
+        with db.read_conn() as rconn, patch.object(api, "_bucket_window_start", spy):
+            wb = {}
+            api._attach_quota_blocks(wb, "personal", cfg.PERSONAL_PRED, rconn, self.now, lean=True)
+        self.assertEqual(len(calls), 3, calls)
+        self.assertEqual(set(calls), {"seven_day", "five_hour", "scoped:opus"})
 
     def test_rolling_week_runs_single_cost_query(self):
         with db.write_txn() as conn:
@@ -266,6 +305,33 @@ class SummarizerPerfTest(TempDBTestCase):
             self.assertEqual(r["tool_calls"], 1)
             self.assertEqual(r["input_tokens"], 500)
             self.assertEqual(r["output_tokens"], 100)
+
+    def test_duplicate_days_across_chunk_boundary_do_not_double_count(self):
+        """M2 regression: duplicate day entries straddling _SCAN_CHUNK_DAYS (14)
+        must not scan the duplicated day twice."""
+        base = datetime(2026, 12, 14, 10, 0, 0, tzinfo=TZ).timestamp()
+        with db.write_txn() as conn:
+            conn.execute(
+                "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,"
+                "source_machine,project_dir,is_human_prompt,is_sidechain,account_email,"
+                "plan,source_client) VALUES('du1','user',?,?,'2026-12-14','ds1','m1',"
+                "'proj',1,0,'a1@gmail.com','max','claude-code')",
+                (_iso(base), base),
+            )
+            conn.execute(
+                "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,request_id,"
+                "source_machine,project_dir,model,is_sidechain,input_tokens,output_tokens,"
+                "account_email,plan,source_client) VALUES('da1','assistant',?,?,'2026-12-14',"
+                "'ds1','dr1','m1','proj','claude-opus-4-8',0,100,100,'a1@gmail.com','max','claude-code')",
+                (_iso(base + 10), base + 10),
+            )
+        days = [f"2026-12-{d:02d}" for d in range(1, 14)] + ["2026-12-14", "2026-12-14", "2026-12-15"]
+        summarizer.summarize_days(days)
+        row = self.conn.execute(
+            "SELECT human_prompts, active_s FROM daily_summary WHERE day='2026-12-14'"
+        ).fetchone()
+        self.assertEqual(row["human_prompts"], 1)
+        self.assertAlmostEqual(row["active_s"], 10.0, places=6)
 
 
 class NowAndMtdPerfTest(TempDBTestCase):

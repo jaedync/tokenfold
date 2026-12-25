@@ -132,6 +132,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
 
     all_day_data: dict[str, dict[str, dict]] = {}
     day_acct_meta_mut: dict[tuple, list] = {}
+    tool_day_acct_meta_mut: dict[tuple, list] = {}
 
     def _acct_days(acct: str) -> dict[str, dict]:
         ad = all_day_data.get(acct)
@@ -165,7 +166,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
         acct, d, name, machine, cnt, plan, org, org_type, org_uuid = r
         if d not in days_set:
             continue
-        _update_max_meta(day_acct_meta_mut, (d, acct), plan, org, org_type, org_uuid)
+        _update_max_meta(tool_day_acct_meta_mut, (d, acct), plan, org, org_type, org_uuid)
         dd = _acct_days(acct)[d]
         dd["tool"][name] = dd["tool"].get(name, 0) + cnt
         dd["tool_calls"] += cnt
@@ -314,7 +315,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
             acct, sid, aid, is_side, pday, ts, etype, model, provider, client, has_tu, pi_copy = r
             if pi_copy or (client == "claude-code" and sid is not None and sid in excluded_sids):
                 continue
-            if not is_side and aid is None:
+            if is_side == 0 and aid is None and client != "antigravity":
                 session_context[(acct, sid, pday)] = (pday, ts, etype, model, provider, client, has_tu)
             elif aid is not None:
                 agent_context[(acct, aid, pday)] = (pday, ts, etype, model, provider, client)
@@ -330,7 +331,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
     main_user_ts: dict[tuple[str, str], list[float]] = defaultdict(list)
     agent_user_ts: dict[tuple[str, str], list[float]] = defaultdict(list)
 
-    sorted_days = sorted(days)
+    sorted_days = sorted(days_set)
     chunk_size = _SCAN_CHUNK_DAYS if len(sorted_days) > _SCAN_CHUNK_DAYS else len(sorted_days)
     for offset in range(0, len(sorted_days), chunk_size):
         chunk = sorted_days[offset:offset + chunk_size]
@@ -366,12 +367,12 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
 
             # Q3 + machine prompts
             if is_hp == 1:
-                if not is_side:
+                if is_side == 0:
                     dd["human_prompts"] += 1
                 dd["machine"][machine]["prompts"] += 1
 
             # Q4: prompt -> model attribution
-            if not is_side and aid is None:
+            if is_side == 0 and aid is None:
                 if etype == "user" and is_hp == 1:
                     q4_key = (acct, sid)
                     q4_pending[q4_key] = q4_pending.get(q4_key, 0) + 1
@@ -384,7 +385,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
                     q4_pending[q4_key] = 0
 
             # Q5: main session active time gaps (Antigravity does not measure timing)
-            if not is_side and aid is None and (etype == "user" or etype == "assistant") and client != "antigravity":
+            if is_side == 0 and aid is None and (etype == "user" or etype == "assistant") and client != "antigravity":
                 pm_key = (acct, sid)
                 prev = prev_main.get(pm_key)
                 if session_context:
@@ -447,7 +448,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
             if etype == "user":
                 if aid is not None:
                     agent_user_ts[(acct, aid)].append(ts)
-                elif not is_side:
+                elif is_side == 0:
                     main_user_ts[(acct, sid)].append(ts)
 
     for (acct, d), sids in sessions_seen.items():
@@ -474,6 +475,9 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
         gen["gen_s"] += gen_time
         gen["gen_out"] += out_tok
 
+    for key, meta_vals in tool_day_acct_meta_mut.items():
+        if key not in day_acct_meta_mut:
+            day_acct_meta_mut[key] = meta_vals
     day_acct_meta = {k: tuple(v) for k, v in day_acct_meta_mut.items()}
     return all_day_data, day_acct_meta
 
@@ -532,6 +536,7 @@ def _summarize(conn, days, txn):
     if not days:
         return
 
+    days = list(dict.fromkeys(days))
     placeholders = ",".join("?" for _ in days)
 
     # Phase 1 — READ ONLY: accumulate every account's rows in one consolidated

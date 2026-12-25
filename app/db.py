@@ -179,8 +179,6 @@ CREATE INDEX IF NOT EXISTS idx_events_human_ts ON events(ts_epoch, session_id)
 CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts_epoch);
 CREATE INDEX IF NOT EXISTS idx_events_billable_ts ON events(ts_epoch)
     WHERE type='assistant' AND request_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_events_main_activity_ts ON events(ts_epoch, session_id)
-    WHERE type IN ('user','assistant') AND is_sidechain=0 AND agent_id IS NULL;
 
 CREATE TABLE IF NOT EXISTS tool_uses (
     tool_use_id       TEXT PRIMARY KEY,
@@ -376,11 +374,6 @@ _POST_MIGRATION_INDEXES = (
     # Only Pi rows carry a key, so the index holds Pi rows alone.
     "CREATE INDEX IF NOT EXISTS idx_events_pi_copy_key "
     "ON events(pi_copy_key) WHERE pi_copy_key IS NOT NULL",
-    # Time-leading partial index for _active_seconds range scans (avoids
-    # skip-scanning every historical session via idx_events_session_activity).
-    "CREATE INDEX IF NOT EXISTS idx_events_main_activity_ts "
-    "ON events(ts_epoch, session_id) "
-    "WHERE type IN ('user','assistant') AND is_sidechain=0 AND agent_id IS NULL",
 )
 
 # Covering index for the ledger's per-session activity scan (active time,
@@ -394,6 +387,15 @@ _ACTIVITY_INDEX_DDL = (
     "CREATE INDEX IF NOT EXISTS idx_events_session_activity "
     "ON events(session_id, agent_id, ts_epoch, is_human_prompt, pi_copy) "
     "WHERE type IN ('user','assistant')")
+
+# Time-leading partial index for _active_seconds range scans (avoids
+# skip-scanning every historical session via idx_events_session_activity).
+# Gated on column presence like _ACTIVITY_INDEX_DDL for pre-migration DBs.
+_MAIN_ACTIVITY_INDEX_COLUMNS = {"ts_epoch", "session_id", "type", "is_sidechain", "agent_id"}
+_MAIN_ACTIVITY_INDEX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_events_main_activity_ts "
+    "ON events(ts_epoch, session_id) "
+    "WHERE type IN ('user','assistant') AND is_sidechain=0 AND agent_id IS NULL")
 
 
 # Created after the first key pass, so it is built empty instead of holding
@@ -437,8 +439,11 @@ def _migrate(conn) -> None:
     conn.execute("DROP INDEX IF EXISTS idx_events_source")
     # Superseded by idx_events_human_ts(ts_epoch, session_id) WHERE is_human_prompt=1.
     conn.execute("DROP INDEX IF EXISTS idx_events_human")
-    if _ACTIVITY_INDEX_COLUMNS <= {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
+    event_cols = {r[1] for r in conn.execute("PRAGMA table_info(events)")}
+    if _ACTIVITY_INDEX_COLUMNS <= event_cols:
         conn.execute(_ACTIVITY_INDEX_DDL)
+    if _MAIN_ACTIVITY_INDEX_COLUMNS <= event_cols:
+        conn.execute(_MAIN_ACTIVITY_INDEX_DDL)
 
     # Pi request IDs are ``pi:<40 hex>:<provider response ID>``. Older rows
     # predate message_id preservation, so recover Anthropic msg_* IDs in place.

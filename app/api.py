@@ -29,20 +29,28 @@ from .limit_windows import (_bucket_window_start, _iso_to_epoch,
                             _scrub_to_minute_or_none)
 
 
+def _has_main_activity_index(conn) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='index' "
+        "AND name='idx_events_main_activity_ts'"
+    ).fetchone() is not None
+
+
 def _active_seconds(conn, pred, start, end):
     """Sum intra-session gaps below IDLE_THRESHOLD_S over [start, end) for the
     given scope predicate. Shared by the rolling-7d week_active_s and the
     limit-window active_s so both windows accumulate active time identically.
 
-    Pinned to idx_events_main_activity_ts(ts_epoch, session_id) with ORDER BY
-    ts_epoch so SQLite range-scans only [start, end) without skip-scanning all
-    historical sessions or allocating a TEMP B-TREE for ORDER BY session_id.
+    Pinned to idx_events_main_activity_ts(ts_epoch, session_id) when present
+    with ORDER BY ts_epoch so SQLite range-scans only [start, end) without
+    skip-scanning all historical sessions or allocating a TEMP B-TREE.
     """
+    hint = "INDEXED BY idx_events_main_activity_ts " if _has_main_activity_index(conn) else ""
     total = 0.0
     last_ts: dict[str, float] = {}
     for e in conn.execute(
         "SELECT session_id, ts_epoch "
-        "FROM events INDEXED BY idx_events_main_activity_ts "
+        f"FROM events {hint}"
         "WHERE ts_epoch>=? AND ts_epoch<? "
         "AND type IN ('user','assistant') "
         "AND is_sidechain=0 AND agent_id IS NULL "
@@ -109,7 +117,8 @@ def _bucket_pace(key, pct, resets_at, now, conn=None, observed=None, source=None
     resets_epoch = _iso_to_epoch(resets_at)
     start = None
     if conn is not None and resets_epoch is not None:
-        cache_key = (key, resets_epoch, window_s, observed, source)
+        floored_reset = (resets_epoch // 60) * 60.0
+        cache_key = (key, floored_reset, window_s, observed, source)
         if start_cache is not None and cache_key in start_cache:
             start = start_cache[cache_key]
         else:
@@ -361,7 +370,8 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
                     buckets = oauth_block["buckets"]
 
                     def _window_start(bkey, resets_epoch, window_s):
-                        ck = (bkey, resets_epoch, window_s, observed, history_source)
+                        floored_reset = (resets_epoch // 60) * 60.0
+                        ck = (bkey, floored_reset, window_s, observed, history_source)
                         if ck not in start_cache:
                             start_cache[ck] = _bucket_window_start(
                                 conn, bkey, resets_epoch, window_s, observed,
