@@ -905,7 +905,7 @@ def run_push_cycle(cursors: dict) -> dict:
                      and cached[:2] == sig)
         ino_ok = (byte_entry is None
                   or (byte_entry[1] is None or byte_entry[1] == st_ino))
-        if cursor_line and sig_match and ino_ok:
+        if (cursor_line or byte_entry is not None) and sig_match and ino_ok:
             fresh_stats[cursor_key] = cached
             continue
 
@@ -918,15 +918,14 @@ def run_push_cycle(cursors: dict) -> dict:
             log(f"Cannot read {jsonl_path}: {e}")
             continue
 
-        def _entry(offset: int, partial: bool) -> list[int]:
-            return [0, -1, offset, st_ino] if partial else [st[0], st[1], offset, st_ino]
-
+        # Store the pre-read [mtime_ns, size, new_byte_offset, st_ino] even when
+        # a trailing partial line exists: while the file is unchanged on disk,
+        # watch_loop stays idle instead of spinning at 1 Hz; as soon as the
+        # writer finishes the line (even 1 byte '\n'), (mtime_ns, size) changes
+        # and the next tick seeks to new_byte_offset to deliver it.
         if not complete_lines:
-            if not has_partial:
-                cursors[cursor_key] = new_line_num
-                fresh_stats[cursor_key] = _entry(new_byte_offset, False)
-            elif new_byte_offset > 0 or cached is not None:
-                fresh_stats[cursor_key] = _entry(new_byte_offset, True)
+            cursors[cursor_key] = new_line_num
+            fresh_stats[cursor_key] = [st[0], st[1], new_byte_offset, st_ino]
             continue
 
         log(f"{jsonl_path.name}: {len(complete_lines)} new lines (from line {start_line})")
@@ -944,7 +943,7 @@ def run_push_cycle(cursors: dict) -> dict:
 
         if not events:
             cursors[cursor_key] = new_line_num
-            fresh_stats[cursor_key] = _entry(new_byte_offset, has_partial)
+            fresh_stats[cursor_key] = [st[0], st[1], new_byte_offset, st_ino]
             continue
 
         # Send in batches
@@ -967,7 +966,7 @@ def run_push_cycle(cursors: dict) -> dict:
             # sig is the PRE-read value: if the file grew during the read we
             # re-read the new tail next run rather than skip unread data.
             cursors[cursor_key] = new_line_num
-            fresh_stats[cursor_key] = _entry(new_byte_offset, has_partial)
+            fresh_stats[cursor_key] = [st[0], st[1], new_byte_offset, st_ino]
 
     # On full scans prune deleted transcripts; on hot ticks preserve cold entries.
     cursors[STAT_CACHE_KEY] = fresh_stats
@@ -1043,9 +1042,9 @@ def watch_loop(max_iterations=None) -> None:
                 files = find_session_files()
                 file_proj = {str(p): pd for pd, p in files}
                 hot = select_hot_set(files, now=now)
-                # A fresh glob may reveal new/changed files: compare against the
-                # consumed signatures, then push if anything moved.
-                if hot_set_changed(hot, sigs):
+                # Compare ALL discovered files (including cold unpushed files)
+                # against consumed signatures so cold transcripts catch up too.
+                if hot_set_changed([p for _, p in files], sigs):
                     cursors = _run_scoped_cycle(cursors, files, is_full_scan=True)
                     save_cursors(cursors)
                     did_cycle = True

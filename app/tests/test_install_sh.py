@@ -107,6 +107,12 @@ class InstallScriptTest(TempDBTestCase):
             for host in bad_hosts:
                 r = c.get("/install.sh", headers={"Host": host})
                 self.assertEqual(r.status_code, 400, f"host {host!r} was not rejected: {r.status_code}")
+        # M3: Unicode decimal digits in port must be rejected (ASCII [0-9] only)
+        from fastapi import HTTPException
+        for unicode_host in ("example.com:\uff18\uff10", "[::1]:\uff18\uff10"):
+            with self.assertRaises(HTTPException) as ctx:
+                app.install._validate_host(unicode_host)
+            self.assertEqual(ctx.exception.status_code, 400)
 
     def test_accepts_valid_hosts_and_ports(self):
         with self.client() as c:

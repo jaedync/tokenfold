@@ -173,14 +173,13 @@ class RebuildIntervalTest(TempDBTestCase):
         self.assertEqual(len(self.starts), 2)
 
     def test_budget_post_rebuilds_without_the_wait(self):
-        import asyncio
         import app.monthly_budget as mb
         from app.models import EnterpriseBudgetRequest
         with patch.object(agg, "trigger_eager_rebuild") as trig, \
                 patch.object(mb, "_require_writable", lambda: None), \
                 patch.object(mb, "set_budget", lambda conn, value: None), \
                 patch.object(mb, "get_budget", lambda conn: 5.0):
-            asyncio.run(mb.post_enterprise_budget(EnterpriseBudgetRequest(budget_usd=5.0)))
+            mb.post_enterprise_budget(EnterpriseBudgetRequest(budget_usd=5.0))
         trig.assert_called_once_with(immediate=True)
 
     def test_shutdown_ends_the_wait(self):

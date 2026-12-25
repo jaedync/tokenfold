@@ -299,6 +299,47 @@ class B14RollupAndSweepTest(TempDBTestCase):
                     rq._pending.clear()
                     rq._last_started = None
 
+    def test_rollup_queue_durable_serialized_against_unqueue(self):
+        """H1 regression: _unqueue cannot run between write_txn commit and
+        _durable.update(), so a subsequent request never skips persistence."""
+        unqueue_ran = threading.Event()
+        orig_queue = db.queue_rollup_days
+
+        def queue_and_race(conn, days):
+            orig_queue(conn, days)
+            # Attempt _unqueue concurrently from another thread while request()
+            # still holds WRITE_LOCK: it must block until _durable.update() finishes.
+            def try_unqueue():
+                with rq._lock:
+                    rq._pending.clear()
+                rq._unqueue(sorted(days))
+                unqueue_ran.set()
+            t = threading.Thread(target=try_unqueue)
+            t.start()
+            self._race_thread = t
+
+        self._race_thread = None
+        with patch.object(rq, "ROLLUP_MIN_INTERVAL_S", 60.0), \
+             patch.object(db, "queue_rollup_days", queue_and_race):
+            with rq._lock:
+                rq._last_started = time.monotonic()
+            try:
+                rq.request({"2026-12-24"})
+                self._race_thread.join(2.0)
+                self.assertTrue(unqueue_ran.is_set())
+                # After _unqueue removed 2026-12-24 from meta, a second request
+                # MUST persist it back to SQLite (not see a stale _durable hit).
+                rq.request({"2026-12-24"})
+                self.assertEqual(db.queued_rollup_days(self.conn), {"2026-12-24"})
+            finally:
+                db.begin_shutdown()
+                rq.join(2.0)
+                db._shutdown.clear()
+                with rq._lock:
+                    rq._pending.clear()
+                    rq._durable.clear()
+                    rq._last_started = None
+
     def test_background_full_sweep_streams_day_by_day_and_honors_shutdown(self):
         with db.write_txn() as conn:
             for d in ("2026-12-20", "2026-12-21", "2026-12-22"):

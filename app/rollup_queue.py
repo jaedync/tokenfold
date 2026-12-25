@@ -113,10 +113,17 @@ def request(days) -> None:
         already_durable = days <= _durable
     try:
         if not already_durable:
-            with db.write_txn() as conn:
-                db.queue_rollup_days(conn, days)
-            with _lock:
-                if _durable_gen == db.generation():
+            # Hold WRITE_LOCK across commit and _durable update (matching
+            # _unqueue's WRITE_LOCK -> _lock order) so _unqueue cannot remove
+            # days from meta between commit and _durable.update(days).
+            with db.WRITE_LOCK:
+                with db.write_txn() as conn:
+                    db.queue_rollup_days(conn, days)
+                with _lock:
+                    gen_now = db.generation()
+                    if _durable_gen != gen_now:
+                        _durable.clear()
+                        _durable_gen = gen_now
                     _durable.update(days)
     finally:
         _ensure_worker()  # also when the durable write failed

@@ -37,8 +37,8 @@ _HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
 )
-_IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
-_HOST_PORT_RE = re.compile(r"^([^:]+)(?::(\d{1,5}))?$")
+_IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::([0-9]{1,5}))?$")
+_HOST_PORT_RE = re.compile(r"^([^:]+)(?::([0-9]{1,5}))?$")
 
 
 def _validate_host(host: str) -> str:
