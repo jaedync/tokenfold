@@ -173,6 +173,20 @@ class HAReadKeyTest(TempDBTestCase):
                 r = c.post(path, json={}, headers={"X-API-Key": self.READ_KEY})
                 self.assertEqual(r.status_code, 401, path)
 
+    def test_read_key_cannot_read_fleet_state(self):
+        """The display key stays on the scrubbed /api/ha. Fleet reads carry
+        session and project names, so they need AGENT_STATE_READ_TOKEN."""
+        c = self.client()
+        for read_token in ("", "fleet-read-token"):
+            with patch.object(app.config, "READ_API_KEY", self.READ_KEY), \
+                 patch.object(app.config, "AGENT_STATE_READ_TOKEN", read_token):
+                # agent-events is last: an accepted key would open its stream.
+                for path in ("/api/agent-state", "/api/light", "/api/agent-events"):
+                    for headers in ({"Authorization": f"Bearer {self.READ_KEY}"},
+                                    {"X-API-Key": self.READ_KEY}):
+                        r = c.get(path, headers=headers)
+                        self.assertEqual(r.status_code, 401, (path, list(headers), read_token))
+
     def test_unset_read_key_does_not_open_ha(self):
         with patch.object(app.config, "READ_API_KEY", ""):
             c = self.client()

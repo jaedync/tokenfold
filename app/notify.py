@@ -132,8 +132,8 @@ def _check_auth(authorization: str | None) -> bool:
 def _check_read_auth(authorization: str | None) -> bool:
     """Read auth for GET /api/agent-state, GET /api/agent-events, and GET /api/light.
 
-    Accepts AGENT_STATE_READ_TOKEN, TOKENFOLD_READ_API_KEY (READ_API_KEY), or
-    STATS_API_KEY. Falls back to NOTIFY_TOKEN only while AGENT_STATE_READ_TOKEN
+    Accepts AGENT_STATE_READ_TOKEN or STATS_API_KEY. TOKENFOLD_READ_API_KEY is
+    refused: display hosts hold it for the scrubbed /api/ha only. Falls back to NOTIFY_TOKEN only while AGENT_STATE_READ_TOKEN
     is unset so live displays keep working until cutover; once
     AGENT_STATE_READ_TOKEN is configured, write-only NOTIFY_TOKEN is rejected.
     """
@@ -141,17 +141,15 @@ def _check_read_auth(authorization: str | None) -> bool:
         return False
     token = authorization[7:]
     read_tok = config.AGENT_STATE_READ_TOKEN
-    ha_read = config.READ_API_KEY
     ingest = config.STATS_API_KEY
     ok_read = bool(read_tok) and ct_equal(token or "", read_tok or "")
-    ok_ha_read = bool(ha_read) and ct_equal(token or "", ha_read or "")
     ok_ingest = bool(ingest) and ct_equal(token or "", ingest or "")
     ok_legacy_notify = (
         (not read_tok)
         and bool(_notify_token)
         and ct_equal(token or "", _notify_token or "")
     )
-    return ok_read or ok_ha_read or ok_ingest or ok_legacy_notify
+    return ok_read or ok_ingest or ok_legacy_notify
 
 
 def _format_duration(seconds: int) -> str:

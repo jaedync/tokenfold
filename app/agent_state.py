@@ -677,7 +677,7 @@ def reset() -> None:
 
 @router.get("/api/agent-state")
 async def get_agent_state(authorization: str | None = Header(default=None)):
-    # Read-only bearer token (AGENT_STATE_READ_TOKEN / READ_API_KEY / STATS_API_KEY,
+    # Read-only bearer token (AGENT_STATE_READ_TOKEN / STATS_API_KEY,
     # with legacy NOTIFY_TOKEN fallback only while AGENT_STATE_READ_TOKEN is unset).
     from .notify import _check_read_auth
 

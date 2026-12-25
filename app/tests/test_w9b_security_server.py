@@ -320,13 +320,11 @@ class TF02LightAuthTest(unittest.TestCase):
     def test_get_light_accepts_authorized_callers(self):
         with mock.patch.object(config, "DASHBOARD_USER", "jaedyn"), \
              mock.patch.object(config, "DASHBOARD_PASSWORD", "pw"), \
-             mock.patch.object(config, "AGENT_STATE_READ_TOKEN", READ_TOK), \
-             mock.patch.object(config, "READ_API_KEY", HA_READ_TOK):
+             mock.patch.object(config, "AGENT_STATE_READ_TOKEN", READ_TOK):
             c = self.client()
             for label, kwargs in (
                 ("read-token bearer", {"headers": {"Authorization": f"Bearer {READ_TOK}"}}),
                 ("stats-key bearer", {"headers": {"Authorization": f"Bearer {self.api_key}"}}),
-                ("read-api-key header", {"headers": {"X-API-Key": HA_READ_TOK}}),
                 ("stats-key header", {"headers": {"X-API-Key": self.api_key}}),
                 ("dashboard basic auth", {"auth": ("jaedyn", "pw")}),
             ):
@@ -397,7 +395,7 @@ class TF03TokenSeparationTest(unittest.TestCase):
                 200,
             )
             self.assertTrue(notify._check_read_auth(f"Bearer {READ_TOK}"))
-            self.assertTrue(notify._check_read_auth(f"Bearer {HA_READ_TOK}"))
+            self.assertFalse(notify._check_read_auth(f"Bearer {HA_READ_TOK}"))
             self.assertTrue(notify._check_read_auth(f"Bearer {self.api_key}"))
 
             # Write-only NOTIFY_TOKEN is rejected on all fleet read endpoints.
@@ -465,10 +463,10 @@ class TF03TokenSeparationTest(unittest.TestCase):
                 c.get("/api/light", headers={"Authorization": f"Bearer {NOTIFY_TOK}"}).status_code,
                 200,
             )
-            # READ_API_KEY can also read, but cannot write.
+            # READ_API_KEY stays on /api/ha: no fleet reads and no writes.
             self.assertEqual(
                 c.get("/api/agent-state", headers={"Authorization": f"Bearer {HA_READ_TOK}"}).status_code,
-                200,
+                401,
             )
             self.assertEqual(
                 c.post(

@@ -137,14 +137,11 @@ def _check_light_read_auth(
     credentials: HTTPBasicCredentials | None,
 ) -> bool:
     """Allow authorized readers on GET /api/light: fleet read bearer token,
-    machine X-API-Key (STATS_API_KEY or READ_API_KEY), or configured Dashboard
-    Basic Auth. Always fail-closed when credentials are missing."""
+    machine X-API-Key (STATS_API_KEY), or configured Dashboard Basic Auth. Always fail-closed when credentials are missing."""
     if _check_read_auth(authorization):
         return True
-    ingest, read = config.STATS_API_KEY, config.READ_API_KEY
-    ok_ingest = bool(ingest) and ct_equal(x_api_key, ingest)
-    ok_read = bool(read) and ct_equal(x_api_key, read)
-    if ok_ingest or ok_read:
+    ingest = config.STATS_API_KEY
+    if ingest and ct_equal(x_api_key, ingest):
         return True
     return check_dashboard_basic_auth(credentials)
 

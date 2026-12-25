@@ -13,7 +13,7 @@ caller runs on the single uvicorn event loop, so no locking is needed. The route
 yields a hello frame, then serves queued frames, emitting a keepalive comment
 after KEEPALIVE_S idle; a disconnect unregisters the queue in a finally.
 
-Auth is the same fleet ingest token as /api/notify and /api/agent-state; it is
+Auth is the same fleet read check as /api/agent-state; it is
 imported inside the handler (like agent_state.py) to avoid an import cycle.
 """
 import asyncio
@@ -85,7 +85,7 @@ def reset() -> None:
 @router.get("/api/agent-events")
 async def agent_events(request: Request,
                        authorization: str | None = Header(default=None)):
-    # Read-only bearer token (AGENT_STATE_READ_TOKEN / READ_API_KEY / STATS_API_KEY,
+    # Read-only bearer token (AGENT_STATE_READ_TOKEN / STATS_API_KEY,
     # with legacy NOTIFY_TOKEN fallback only while AGENT_STATE_READ_TOKEN is unset).
     # Import inside the handler to avoid a notify <-> events import cycle.
     from .notify import _check_read_auth
