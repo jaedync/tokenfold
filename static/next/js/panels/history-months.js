@@ -88,48 +88,6 @@ export default {
     const body = h('div', { class: 'mo-body' });
     el.append(head.el, lead, state, body);
     let span = 'recent', picked = null, seen = null, scrolledKey = null;
-    let pinnedToEnd = true, boundMc = null, lastMaxScroll = 0, lastLeft = 0;
-
-    function syncScroll(mc) {
-      if (!mc) return;
-      const max = Math.max(0, mc.scrollWidth - mc.clientWidth);
-      if (pinnedToEnd && max > 0) mc.scrollLeft = max;
-      lastMaxScroll = max;
-      lastLeft = Math.min(mc.scrollLeft, max);
-    }
-
-    const onScroll = () => {
-      if (!boundMc) return;
-      const max = Math.max(0, boundMc.scrollWidth - boundMc.clientWidth);
-      // Only the user's scrolls move the pin. A layout also moves the chart when it clamps
-      // the scroll. Its event can come before syncScroll has the new width, or after it
-      // with the position that syncScroll already stored.
-      if (max !== lastMaxScroll || Math.abs(boundMc.scrollLeft - lastLeft) < 1) return;
-      lastLeft = boundMc.scrollLeft;
-      if (max > 0) pinnedToEnd = boundMc.scrollLeft >= max - 4;
-    };
-
-    const resize = new ResizeObserver(() => syncScroll(boundMc));
-    // A rotation can lay the chart out wide and narrow again inside one frame. That
-    // clamps scrollLeft to 0, but the size ends unchanged, so the observer stays quiet.
-    // The window's resize event comes before the clamp's scroll event: pin again here,
-    // or onScroll reads the clamp as a swipe.
-    const onResize = () => syncScroll(boundMc);
-    window.addEventListener('resize', onResize);
-
-    function bindChart(mc) {
-      if (mc === boundMc) return;
-      if (boundMc) {
-        boundMc.removeEventListener('scroll', onScroll);
-        resize.unobserve(boundMc);
-      }
-      boundMc = mc || null;
-      lastMaxScroll = 0;
-      if (boundMc) {
-        boundMc.addEventListener('scroll', onScroll, { passive: true });
-        resize.observe(boundMc);
-      }
-    }
 
     function update(s) {
       const budget = budgetOf(s);
@@ -141,9 +99,9 @@ export default {
         work ? ' The billing meter has the billed amount.' : '');
       const line = feedLine(s.spendHistory, 'the monthly spend');
       patch(state, line, staleNote(s.spendHistory, nowFrom(s)));
-      if (line) { patch(body); bindChart(null); scrolledKey = null; pinnedToEnd = true; return; }
+      if (line) { patch(body); scrolledKey = null; return; }
       const months = (dataOf(s.spendHistory).months || []).filter((m) => m && m.month);
-      if (!months.length) { patch(body, stateLine('No spend is recorded yet.')); bindChart(null); scrolledKey = null; pinnedToEnd = true; return; }
+      if (!months.length) { patch(body, stateLine('No spend is recorded yet.')); scrolledKey = null; return; }
       range.el.hidden = months.length <= RECENT;
       const shown = span === 'all' ? months : months.slice(-RECENT);
       const { series, providers, rows } = buildSeries(shown);
@@ -159,17 +117,11 @@ export default {
           readout(rows[pick], series, budget)),
         legend(providers),
         h('p', { class: 'hl-note' }, 'Select a bar to see its models.'));
-      // When touch layout scrolls the month bars horizontally, start at the newest months
-      // and keep them in view after rotating from landscape to portrait.
-      const mc = body.querySelector('.mo-chart');
+      // On touch screens the bars scroll sideways. history.css puts the scroll origin at the
+      // right, so 0 is the newest month, also after a rotation.
       const sk = `${s.scope}|${span}|${rows.length}`;
-      if (sk !== scrolledKey) {
-        pinnedToEnd = true;
-        scrolledKey = sk;
-      }
-      bindChart(mc);
-      syncScroll(mc);
+      if (sk !== scrolledKey) { body.querySelector('.mo-chart').scrollLeft = 0; scrolledKey = sk; }
     }
-    return { update, destroy: () => { bindChart(null); resize.disconnect(); window.removeEventListener('resize', onResize); } };
+    return { update };
   },
 };

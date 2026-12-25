@@ -175,8 +175,10 @@
   .p-history-months { --reserve-default: 640px; }
 }
 @media (pointer: coarse) {
-  .mo-chart { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-right: 12px; }
-  .mo-plot { min-width: calc(var(--n, 1) * 50px); }
+  /* rtl puts the scroll origin at the right: 0 is the newest month. When a rotation clamps
+     the scroll, it lands there without script. The plot itself stays ltr. */
+  .mo-chart { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-right: 12px; direction: rtl; }
+  .mo-plot { direction: ltr; min-width: calc(var(--n, 1) * 50px); }
   .mo-cols { gap: 4px; }
   .mo-col { min-width: 44px; }
   .mo-cols[data-dense] .mo-col:nth-last-child(even) .mo-x { visibility: visible; }

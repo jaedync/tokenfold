@@ -6,6 +6,15 @@ const {chromium, createRunner, open, text, sideways} = require('./_next_harness.
 
 const {check, finish} = createRunner();
 
+// [distance of the month chart from its newest end, the full scroll distance], from the
+// painted geometry, so the check does not depend on the scroll direction of the chart.
+const monthPos = page => page.evaluate(() => {
+  const m = document.querySelector('.mo-chart');
+  const edge = m.getBoundingClientRect().right - parseFloat(getComputedStyle(m).paddingRight);
+  return [Math.round(document.querySelector('.mo-plot').getBoundingClientRect().right - edge), m.scrollWidth - m.clientWidth];
+});
+const frames = page => page.evaluate(async () => { for (let i = 0; i < 3; i += 1) await new Promise(requestAnimationFrame); });
+
 (async () => {
   const browser = await chromium.launch();
   try {
@@ -268,15 +277,14 @@ const {check, finish} = createRunner();
         const {page, errors, context} = await open(browser, {...phone, url: '/next?mock=1&scope=personal#history',
           fixtureOverride: (name, data) => (/spend-history/.test(name) && /enterprise|work/.test(name) ? {...data, months: []} : null)});
         await page.waitForSelector('.mo-chart');
-        const left = () => page.evaluate(() => { const m = document.querySelector('.mo-chart'); return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]; });
-        const [at, max] = await left();
-        assert.ok(max > 0 && at === max, `starts at the newest month, ${at} of ${max}`);
+        const [at, max] = await monthPos(page);
+        assert.ok(max > 0 && at === 0, `starts at the newest month, ${at} of ${max}`);
         // The work scope has no months, so the chart leaves the page.
         await page.tap('.seg [data-scope="enterprise"]');
         await page.waitForSelector('.mo-chart', {state: 'detached'});
         await page.tap('.seg [data-scope="personal"]');
         await page.waitForSelector('.mo-chart');
-        assert.deepEqual(await left(), [max, max], 'back at the newest month');
+        assert.deepEqual(await monthPos(page), [0, max], 'back at the newest month');
         assert.deepEqual(errors, []);
         await context.close();
       }
@@ -290,7 +298,6 @@ const {check, finish} = createRunner();
           const chartRect = chart.getBoundingClientRect();
           const labels = [...document.querySelectorAll('.p-history-months .mo-y, .p-history-months .mo-gl em')];
           return {
-            scrollLeft: Math.round(chart.scrollLeft),
             maxScroll: chart.scrollWidth - chart.clientWidth,
             count: labels.length,
             offscreen: labels.filter((el) => {
@@ -301,7 +308,8 @@ const {check, finish} = createRunner();
             texts: labels.map((el) => el.textContent.trim()),
           };
         });
-        assert.ok(vis.maxScroll > 0 && vis.scrollLeft === vis.maxScroll, `starts at newest month: ${JSON.stringify(vis)}`);
+        assert.ok(vis.maxScroll > 0, `the bars scroll: ${JSON.stringify(vis)}`);
+        assert.equal((await monthPos(page))[0], 0, 'starts at the newest month');
         assert.ok(vis.count >= 2 && vis.texts.every((t) => /^\$/.test(t)), `dollar labels missing: ${JSON.stringify(vis)}`);
         assert.deepEqual(vis.offscreen, [], `dollar labels offscreen before swipe: ${JSON.stringify(vis)}`);
         assert.deepEqual(errors, []);
@@ -314,80 +322,46 @@ const {check, finish} = createRunner();
           url: '/next?mock=1&scope=personal#history',
         });
         await page.waitForSelector('.mo-chart');
-        await page.setViewportSize({width: 393, height: 659});
-        await page.waitForFunction(() => {
-          const m = document.querySelector('.mo-chart');
-          return m && m.scrollWidth > m.clientWidth && Math.abs(m.scrollLeft - (m.scrollWidth - m.clientWidth)) <= 1;
-        }, null, {timeout: 3000});
-        const pos = await page.evaluate(() => {
-          const m = document.querySelector('.mo-chart');
-          return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth];
-        });
-        assert.deepEqual(pos, [pos[1], pos[1]], `after landscape-to-portrait rotation: ${JSON.stringify(pos)}`);
-        // Portrait -> landscape -> portrait round-trip stays pinned to newest months.
-        await page.setViewportSize({width: 852, height: 393});
-        await page.waitForFunction(() => {
-          const m = document.querySelector('.mo-chart');
-          return m && m.scrollWidth <= m.clientWidth;
-        }, null, {timeout: 3000});
-        await page.setViewportSize({width: 393, height: 659});
-        await page.waitForFunction(() => {
-          const m = document.querySelector('.mo-chart');
-          return m && m.scrollWidth > m.clientWidth && Math.abs(m.scrollLeft - (m.scrollWidth - m.clientWidth)) <= 1;
-        }, null, {timeout: 3000});
-        // A wide layout can come and go inside one frame during a rotation. It clamps the
-        // scroll to 0, but the chart ends at its old width, so ResizeObserver stays quiet.
-        // The browser sends resize first and the clamp's scroll event after it.
-        const clamped = await page.evaluate(async () => {
-          const m = document.querySelector('.mo-chart');
-          m.style.width = '800px';
-          const during = m.scrollWidth - m.clientWidth;
-          m.style.width = '';
-          const after = m.scrollLeft;
-          window.dispatchEvent(new Event('resize'));
-          for (let i = 0; i < 3; i += 1) await new Promise(requestAnimationFrame);
-          return {during, after, end: [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]};
-        });
-        assert.deepEqual([clamped.during, clamped.after], [0, 0], 'the wide layout clamps the scroll');
-        assert.equal(clamped.end[0], clamped.end[1], `after a wide layout inside one frame: ${JSON.stringify(clamped)}`);
-        // A swipe away from the end survives a rotation to a width that still scrolls. That
-        // width clamps the scroll to its own right end, which must not pin the chart again.
-        await page.evaluate(() => { document.querySelector('.mo-chart').scrollLeft = 120; });
-        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-        await page.setViewportSize({width: 667, height: 375});
-        await page.waitForFunction(() => { const m = document.querySelector('.mo-chart'); const max = m.scrollWidth - m.clientWidth; return max > 0 && max < 120; }, null, {timeout: 3000});
-        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-        await page.setViewportSize({width: 393, height: 659});
-        await page.waitForFunction(() => { const m = document.querySelector('.mo-chart'); return m.scrollWidth - m.clientWidth > 120; }, null, {timeout: 3000});
-        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-        const [swiped, end] = await page.evaluate(() => { const m = document.querySelector('.mo-chart'); return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]; });
-        assert.ok(swiped <= 120 && swiped < end, `a manual swipe must survive a rotation, at ${swiped} of ${end}`);
-        // The same clamp with the other event order: the observer stores the new width first,
-        // and the clamp's scroll event comes in the next frame.
-        const late = await page.evaluate(async () => {
-          const m = document.querySelector('.mo-chart');
-          const frames = async () => { for (let i = 0; i < 3; i += 1) await new Promise(requestAnimationFrame); };
-          const seen = [];
-          const ro = new ResizeObserver(() => seen.push('observer'));
-          ro.observe(m); m.scrollLeft = 120; await frames(); seen.length = 0;
-          m.addEventListener('scroll', () => seen.push('scroll'));
-          m.style.width = `${m.scrollWidth - 25}px`; await frames();
-          const order = seen.join(' '), max = m.scrollWidth - m.clientWidth;
-          m.style.width = ''; await frames(); ro.disconnect();
-          return {order, max, end: [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]};
-        });
-        assert.equal(late.order, 'observer scroll', 'the observer runs before the scroll event');
-        assert.ok(late.max > 0 && late.max < 120, `the new width clamps the scroll: ${JSON.stringify(late)}`);
-        assert.ok(late.end[0] <= 120 && late.end[0] < late.end[1], `a late clamp event must not pin the chart: ${JSON.stringify(late)}`);
-        // Manual scroll away from the right edge stays preserved when picking a visible bar.
+        const rotate = async (width, height) => { await page.setViewportSize({width, height}); await frames(page); };
+        await rotate(393, 659);
+        const [first, max] = await monthPos(page);
+        assert.ok(max > 0 && first === 0, `after landscape-to-portrait rotation: ${first} of ${max}`);
+        await rotate(852, 393);
+        assert.equal((await monthPos(page))[1], 0, 'all the bars fit in landscape');
+        await rotate(393, 659);
+        assert.deepEqual(await monthPos(page), [0, max], 'after a round trip');
+        // A wide layout can come and go inside one frame. The browser then sends only a
+        // scroll event for the clamp: no resize event, and no ResizeObserver call.
         await page.evaluate(() => {
           const m = document.querySelector('.mo-chart');
-          m.scrollLeft = 24;
-          m.dispatchEvent(new Event('scroll'));
+          m.style.width = '800px';
+          if (m.scrollWidth !== m.clientWidth) throw new Error('the wide layout must fit all the bars');
+          m.style.width = '';
+          return m.scrollWidth;
         });
+        await frames(page);
+        assert.deepEqual(await monthPos(page), [0, max], 'after a wide layout inside one frame');
+        for (let i = 0; i < 10; i += 1) {
+          await page.setViewportSize({width: 852, height: 393});
+          await page.setViewportSize({width: 393, height: 659});
+        }
+        await frames(page);
+        assert.deepEqual(await monthPos(page), [0, max], 'after 10 fast rotations');
+        // A swipe to older months stays when the user selects a bar there.
+        await page.evaluate(() => { document.querySelector('.mo-chart').scrollBy(-275, 0); });
+        await frames(page);
+        assert.deepEqual(await monthPos(page), [275, max], 'a swipe moves to older months');
         await page.locator('.mo-col').nth(2).tap();
-        const manualPos = await page.evaluate(() => Math.round(document.querySelector('.mo-chart').scrollLeft));
-        assert.equal(manualPos, 24, `manual scroll position must be preserved, got ${manualPos}`);
+        await frames(page);
+        assert.equal(await page.locator('.mo-col').nth(2).getAttribute('aria-pressed'), 'true');
+        assert.deepEqual(await monthPos(page), [275, max], 'a tap on a bar must keep the swipe');
+        // A new range starts at its newest month again.
+        const all = page.locator('.p-history-months .seg [data-value="all"]');
+        if (await all.isVisible()) {
+          await all.tap();
+          await frames(page);
+          assert.equal((await monthPos(page))[0], 0, 'a new range starts at the newest month');
+        }
         assert.deepEqual(errors, []);
         await context.close();
       }
