@@ -379,6 +379,25 @@ async function check(name, page, fn) {
       must(t.store.get().traj.data === 'work-points', 'the new data is not in');
     });
 
+    await check('param change while a request is in flight aborts the stale request immediately', page, async () => {
+      const t = setup();
+      t.store.set('day', '2026-12-23');
+      const spec = {endpoint: 'p', params: (s) => ({day: s.day})};
+      const rel = t.feeds.want('p', spec);
+      await tick();
+      const first = t.open('p');
+      must(first.length === 1 && first[0].params.day === '2026-12-23', 'initial request not sent');
+      // Params change BEFORE the first request resolves: must abort first and start second.
+      t.store.set('day', '2026-12-24');
+      await tick();
+      must(first[0].done === true, 'stale in-flight request was not aborted');
+      const second = t.open('p');
+      must(second.length === 1 && second[0].params.day === '2026-12-24', `expected in-flight refetch with new params, got ${JSON.stringify(second.map((c) => c.params))}`);
+      await t.answer('p', {day: '2026-12-24'});
+      must(t.store.get().p.data.day === '2026-12-24', 'updated data not stored');
+      rel();
+    });
+
     if (errors.length) failures.push('page errors: ' + errors.join('; '));
   } finally {
     await browser.close();

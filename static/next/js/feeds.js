@@ -248,10 +248,11 @@ export function createFeeds({ store, api, mock, env = window, switchHoldMs = SWI
     holdTimer = setTimeout(finishSwitch, switchHoldMs);
   }
 
-  // A feed whose params depend on another feed refetches when they change.
+  // A feed whose params depend on another feed refetches when they change,
+  // aborting any obsolete in-flight request via run().
   store.subscribe(() => {
     for (const f of feeds.values()) {
-      if (!f.users || !f.spec.params || f.ctrl) continue;
+      if (!f.users || !f.spec.params) continue;
       const p = params(f);
       if (p !== null && JSON.stringify(p) !== f.paramsKey) schedule(f, 0);
     }

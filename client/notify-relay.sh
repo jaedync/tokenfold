@@ -35,8 +35,14 @@ elif [ "$HOOK_EVENT" = "Stop" ]; then
   sleep 0.5
 
   if [ -n "$TRANSCRIPT" ] && [ -f "$TRANSCRIPT" ]; then
-    # Find actual user prompt (string content), skip system/compaction messages
-    LAST_USER_TS=$(tac "$TRANSCRIPT" | jq -r 'select(
+    # Find actual user prompt (string content), skip system/compaction messages.
+    # GNU tac is absent on stock macOS; fall back to BSD tail -r.
+    if command -v tac >/dev/null 2>&1; then
+      REV_CMD=(tac "$TRANSCRIPT")
+    else
+      REV_CMD=(tail -r "$TRANSCRIPT")
+    fi
+    LAST_USER_TS=$("${REV_CMD[@]}" | jq -r 'select(
       .type == "user" and
       (.message.content | type) == "string" and
       (.message.content | test("^\\s*<|^This session is being continued") | not)

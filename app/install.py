@@ -10,7 +10,9 @@ on purpose: the script carries ZERO secrets. The ingest token is passed by the
 operator on the curl command line — it is never baked into the served body.
 """
 
+import ipaddress
 import logging
+import re
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request
@@ -29,6 +31,42 @@ BOOTSTRAP_PATH = Path(__file__).resolve().parent.parent / "client" / "bootstrap.
 # script's own guard treats it as "no baked default".
 _URL_PLACEHOLDER = "__TOKENFOLD_URL__"
 
+_ALLOWED_SCHEMES = frozenset({"http", "https"})
+# Strict RFC 1123 hostname (no quotes, shell metacharacters, slashes, or spaces).
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+_IPV6_HOST_RE = re.compile(r"^\[([0-9A-Fa-f:]+)\](?::(\d{1,5}))?$")
+_HOST_PORT_RE = re.compile(r"^([^:]+)(?::(\d{1,5}))?$")
+
+
+def _validate_host(host: str) -> str:
+    """Validate Host/netloc strictly against hostname, IPv4, or bracketed IPv6
+    plus an optional 1..65535 port so untrusted headers can never inject shell
+    syntax into /install.sh or the dashboard install command."""
+    if not host or len(host) > 255:
+        raise HTTPException(status_code=400, detail="invalid host header")
+    m6 = _IPV6_HOST_RE.fullmatch(host)
+    if m6:
+        addr, port_s = m6.group(1), m6.group(2)
+        try:
+            ipaddress.IPv6Address(addr)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="invalid host header")
+        if port_s is not None and not (1 <= int(port_s) <= 65535):
+            raise HTTPException(status_code=400, detail="invalid host port")
+        return host
+    m = _HOST_PORT_RE.fullmatch(host)
+    if not m:
+        raise HTTPException(status_code=400, detail="invalid host header")
+    name, port_s = m.group(1), m.group(2)
+    if not _HOSTNAME_RE.fullmatch(name):
+        raise HTTPException(status_code=400, detail="invalid host header")
+    if port_s is not None and not (1 <= int(port_s) <= 65535):
+        raise HTTPException(status_code=400, detail="invalid host port")
+    return host
+
 
 def external_base_url(request: Request) -> str:
     """The public base URL the client used to reach us (e.g. 'https://usage.example.com').
@@ -42,8 +80,11 @@ def external_base_url(request: Request) -> str:
     trailing slash — callers append their own path.
     """
     forwarded = request.headers.get("x-forwarded-proto")
-    scheme = forwarded.split(",")[0].strip() if forwarded else request.url.scheme
-    host = request.url.netloc  # Host header, including any :port
+    scheme = (forwarded.split(",")[0].strip() if forwarded else request.url.scheme).lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise HTTPException(status_code=400, detail="invalid forwarded scheme")
+    raw_host = request.headers.get("host")
+    host = _validate_host(raw_host if raw_host is not None else request.url.netloc)
     return f"{scheme}://{host}"
 
 

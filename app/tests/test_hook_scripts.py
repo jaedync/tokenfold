@@ -148,3 +148,78 @@ class RegistrationNormalizationTest(unittest.TestCase):
         once = _run_registration({})
         twice = _run_registration(once)
         self.assertEqual(once, twice)
+
+
+class NotifyRelayPortabilityTest(unittest.TestCase):
+    """client/notify-relay.sh must work on macOS where GNU tac is absent."""
+
+    def test_notify_relay_is_valid_bash(self):
+        script = ROOT / "client" / "notify-relay.sh"
+        r = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_stop_hook_falls_back_to_tail_r_when_tac_missing(self):
+        if subprocess.run(["bash", "-c", "command -v jq"],
+                          capture_output=True).returncode != 0:
+            self.skipTest("jq not available")
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # Copy notify-relay.sh alongside a recording relay-post.sh
+            relay_copy = tmp / "notify-relay.sh"
+            relay_copy.write_text((ROOT / "client" / "notify-relay.sh").read_text())
+            relay_copy.chmod(0o755)
+            out_file = tmp / "posted.json"
+            post_stub = tmp / "relay-post.sh"
+            post_stub.write_text(f'#!/bin/bash\nprintf "%s" "$2" > "{out_file}"\n')
+            post_stub.chmod(0o755)
+
+            # Build a minimal PATH with jq, date, basename, dirname, cat, head, sleep,
+            # and a BSD-compatible tail supporting -r, but deliberately NO tac.
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            for tool in ("bash", "jq", "date", "basename", "dirname", "cat", "head", "sleep"):
+                src = subprocess.check_output(["which", tool], text=True).strip()
+                os.symlink(src, bin_dir / tool)
+            tail_stub = bin_dir / "tail"
+            tail_stub.write_text(
+                "#!/bin/bash\n"
+                'if [ "$1" = "-r" ]; then\n'
+                '  python3 -c \'import sys; lines=open(sys.argv[1]).readlines(); sys.stdout.writelines(reversed(lines))\' "$2"\n'
+                "else\n"
+                '  exec /usr/bin/tail "$@"\n'
+                "fi\n"
+            )
+            tail_stub.chmod(0o755)
+            py3 = subprocess.check_output(["which", "python3"], text=True).strip()
+            os.symlink(py3, bin_dir / "python3")
+
+            transcript = tmp / "session.jsonl"
+            transcript.write_text(
+                json.dumps({"type": "user", "timestamp": "2026-12-24T12:00:00Z",
+                            "message": {"content": "hello world"}}) + "\n"
+                + json.dumps({"type": "assistant", "timestamp": "2026-12-24T12:00:05Z",
+                              "message": {"model": "claude-opus-4-8",
+                                          "content": [{"type": "tool_use", "name": "Read"}],
+                                          "usage": {"input_tokens": 10, "output_tokens": 5}}}) + "\n"
+            )
+            hook_input = json.dumps({
+                "hook_event_name": "Stop",
+                "cwd": "/tmp/demo-proj",
+                "transcript_path": str(transcript),
+            })
+            env = {
+                "PATH": str(bin_dir),
+                "HOME": str(tmp),
+                "NOTIFY_RELAY_URL": "https://example.test",
+                "NOTIFY_RELAY_TOKEN": "tok",
+            }
+            r = subprocess.run(
+                [str(bin_dir / "bash"), str(relay_copy)],
+                input=hook_input, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(out_file.exists(), "Stop hook dropped notification when tac was absent")
+            payload = json.loads(out_file.read_text())
+            self.assertEqual(payload["event"], "stop")
+            self.assertEqual(payload["project"], "demo-proj")
+            self.assertEqual(payload["tool_count"], 1)

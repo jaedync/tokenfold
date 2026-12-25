@@ -32,24 +32,32 @@ def _wait_not_rebuilding(timeout=5.0):
     return False
 
 
-class TriggerEagerRebuildTest(TempDBTestCase):
+class _AggregatorCacheTestCase(TempDBTestCase):
+    """Shared aggregator setup/teardown without shadowing TempDBTestCase._restore."""
+
     def setUp(self):
         super().setUp()
         self.freeze_pricing()
-        # These tests assert per-scope build COUNTS, so pin the worker to a
-        # single scope by clearing any warm scopes leaked from earlier tests
-        # (build_dashboard_data marks the scope it serves).
+        # A real background rebuild spawned by an earlier test's ingest could
+        # still be draining; wait it out so _rebuilding starts False and our
+        # first trigger_eager_rebuild actually spawns a worker.
+        _wait_not_rebuilding()
         with agg._cache_lock:
+            agg._rebuilding = False
+            # Per-scope build-count assertions require a single warm scope.
             agg._warm_scopes.clear()
         self._orig_inner = agg._build_dashboard_data_inner
-        self.addCleanup(self._restore)
+        self.addCleanup(self._restore_aggregator)
 
-    def _restore(self):
+    def _restore_aggregator(self):
         agg._build_dashboard_data_inner = self._orig_inner
         with agg._cache_lock:
             agg._rebuilding = False
             agg._warm_scopes.clear()
         agg._cached_data.clear()
+
+
+class TriggerEagerRebuildTest(_AggregatorCacheTestCase):
 
     def test_invalidates_even_while_rebuild_in_flight(self):
         with agg._cache_lock:
@@ -89,30 +97,9 @@ class TriggerEagerRebuildTest(TempDBTestCase):
                          "replaced by the follow-up build's fresh result")
 
 
-class DrainLoopTest(TempDBTestCase):
+class DrainLoopTest(_AggregatorCacheTestCase):
     """Drain-loop invariants: one worker, no lost rebuilds, coalescing,
     exception safety, version semantics."""
-
-    def setUp(self):
-        super().setUp()
-        self.freeze_pricing()
-        # A real background rebuild spawned by an earlier test's ingest could
-        # still be draining; wait it out so _rebuilding starts False and our
-        # first trigger_eager_rebuild actually spawns a worker.
-        _wait_not_rebuilding()
-        with agg._cache_lock:
-            agg._rebuilding = False
-            # Per-scope build-count assertions require a single warm scope.
-            agg._warm_scopes.clear()
-        self._orig_inner = agg._build_dashboard_data_inner
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        agg._build_dashboard_data_inner = self._orig_inner
-        with agg._cache_lock:
-            agg._rebuilding = False
-            agg._warm_scopes.clear()
-        agg._cached_data.clear()
 
     def test_no_lost_rebuild_and_final_gen_wins(self):
         """An invalidation during a build must produce one more build, and the
@@ -268,27 +255,10 @@ class DrainLoopTest(TempDBTestCase):
                          "version must bump exactly once per invalidation call")
 
 
-class ScopeAwarePrewarmTest(TempDBTestCase):
+class ScopeAwarePrewarmTest(_AggregatorCacheTestCase):
     """The worker must pre-warm every scope requested recently, not only
     DEFAULT_SCOPE — otherwise a tab on the non-default scope hits a cold cache
     (synchronous request-thread build) on every ~1s SSE-driven refetch."""
-
-    def setUp(self):
-        super().setUp()
-        self.freeze_pricing()
-        _wait_not_rebuilding()
-        with agg._cache_lock:
-            agg._rebuilding = False
-            agg._warm_scopes.clear()
-        self._orig_inner = agg._build_dashboard_data_inner
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        agg._build_dashboard_data_inner = self._orig_inner
-        with agg._cache_lock:
-            agg._rebuilding = False
-            agg._warm_scopes.clear()
-        agg._cached_data.clear()
 
     def test_recently_requested_scope_is_prewarmed(self):
         """A scope requested within the TTL is built by the worker, so after a
@@ -333,24 +303,9 @@ class ScopeAwarePrewarmTest(TempDBTestCase):
                       "DEFAULT_SCOPE is always warmed regardless of TTL")
 
 
-class RequestThreadGenCheckTest(TempDBTestCase):
+class RequestThreadGenCheckTest(_AggregatorCacheTestCase):
     """build_dashboard_data's synchronous request-thread build must not clobber
     the cache with pre-invalidation data when an invalidation lands mid-build."""
-
-    def setUp(self):
-        super().setUp()
-        self.freeze_pricing()
-        _wait_not_rebuilding()
-        with agg._cache_lock:
-            agg._rebuilding = False
-        self._orig_inner = agg._build_dashboard_data_inner
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        agg._build_dashboard_data_inner = self._orig_inner
-        with agg._cache_lock:
-            agg._rebuilding = False
-        agg._cached_data.clear()
 
     def test_straddling_build_does_not_write_stale_cache(self):
         """A request-thread build that straddles an invalidation returns its data
@@ -371,23 +326,8 @@ class RequestThreadGenCheckTest(TempDBTestCase):
                          "pre-invalidation build must not clobber the cache")
 
 
-class WorkerExceptionSilenceTest(TempDBTestCase):
+class WorkerExceptionSilenceTest(_AggregatorCacheTestCase):
     """The worker swallows build exceptions so no traceback reaches stderr."""
-
-    def setUp(self):
-        super().setUp()
-        self.freeze_pricing()
-        _wait_not_rebuilding()
-        with agg._cache_lock:
-            agg._rebuilding = False
-        self._orig_inner = agg._build_dashboard_data_inner
-        self.addCleanup(self._restore)
-
-    def _restore(self):
-        agg._build_dashboard_data_inner = self._orig_inner
-        with agg._cache_lock:
-            agg._rebuilding = False
-        agg._cached_data.clear()
 
     def test_worker_build_exception_prints_no_traceback(self):
         """A raising _build_dashboard_data_inner must not escape the worker
@@ -414,6 +354,19 @@ class WorkerExceptionSilenceTest(TempDBTestCase):
                          "worker thread must not spew a traceback to stderr")
         self.assertIn("dashboard rebuild failed", logs.output[0])
         self.assertIn("build blew up", logs.output[0])
+
+
+class TempDBRestoreNotShadowedTest(unittest.TestCase):
+    def test_classes_preserve_tempdb_restore_teardown(self):
+        for cls in (
+            TriggerEagerRebuildTest,
+            DrainLoopTest,
+            ScopeAwarePrewarmTest,
+            RequestThreadGenCheckTest,
+            WorkerExceptionSilenceTest,
+        ):
+            self.assertIs(cls._restore, TempDBTestCase._restore,
+                          f"{cls.__name__} shadows TempDBTestCase._restore")
 
 
 if __name__ == "__main__":
