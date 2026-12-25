@@ -335,6 +335,21 @@ const {check, finish} = createRunner();
           const m = document.querySelector('.mo-chart');
           return m && m.scrollWidth > m.clientWidth && Math.abs(m.scrollLeft - (m.scrollWidth - m.clientWidth)) <= 1;
         }, null, {timeout: 3000});
+        // A wide layout can come and go inside one frame during a rotation. It clamps the
+        // scroll to 0, but the chart ends at its old width, so ResizeObserver stays quiet.
+        // The browser sends resize first and the clamp's scroll event after it.
+        const clamped = await page.evaluate(async () => {
+          const m = document.querySelector('.mo-chart');
+          m.style.width = '800px';
+          const during = m.scrollWidth - m.clientWidth;
+          m.style.width = '';
+          const after = m.scrollLeft;
+          window.dispatchEvent(new Event('resize'));
+          for (let i = 0; i < 3; i += 1) await new Promise(requestAnimationFrame);
+          return {during, after, end: [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]};
+        });
+        assert.deepEqual([clamped.during, clamped.after], [0, 0], 'the wide layout clamps the scroll');
+        assert.equal(clamped.end[0], clamped.end[1], `after a wide layout inside one frame: ${JSON.stringify(clamped)}`);
         // Manual scroll away from the right edge stays preserved when picking a visible bar.
         await page.evaluate(() => {
           const m = document.querySelector('.mo-chart');
