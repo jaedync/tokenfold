@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from .auth import require_api_key
 from .config import TZ_NAME
-from .db import get_conn, queue_rollup_days, write_txn
+from .db import WRITE_LOCK, get_conn, queue_rollup_days, write_txn
 from .claude_usage import parse_claude_usage
 from .pi_price_check import apply_to_row as apply_pi_price_check
 from .event_dedupe import (flag_new_pi_copies, matching_claude_days,
@@ -718,9 +718,12 @@ def _persist_rollup_days_best_effort(days: set[str]) -> None:
     clean = {d for d in days if d}
     if not clean:
         return
+    from . import rollup_queue
     try:
-        with write_txn() as conn:
-            queue_rollup_days(conn, clean)
+        with WRITE_LOCK:
+            with write_txn() as conn:
+                queue_rollup_days(conn, clean)
+            rollup_queue.adopt(clean)
     except Exception:
         logger.exception("durable rollup fallback write failed (days=%s)", sorted(clean))
 

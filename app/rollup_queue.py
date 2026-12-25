@@ -169,6 +169,19 @@ def request(days) -> None:
     _ensure_worker()
 
 
+def adopt(days: set[str]) -> None:
+    """Hand days that the caller just listed in meta to the worker. The caller
+    holds db.WRITE_LOCK from that write to here, as request() does. Without a
+    worker (interval 0) they wait for the startup re-roll."""
+    if ROLLUP_MIN_INTERVAL_S <= 0:
+        return
+    with _lock:
+        _sync_generation_locked(db.generation())
+        _durable.update(days)
+        _pending.update(days)
+    _ensure_worker()
+
+
 def _ensure_worker() -> None:
     global _thread
     with _lock:
