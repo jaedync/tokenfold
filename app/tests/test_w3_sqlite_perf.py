@@ -330,6 +330,8 @@ class B14RollupAndSweepTest(TempDBTestCase):
 
         def queue_and_race(conn, days):
             orig_queue(conn, days)
+            if self._race_thread is not None:
+                return  # the race is only against the first request
             # Attempt _unqueue concurrently from another thread while request()
             # still holds WRITE_LOCK: it must block until _durable.update() finishes.
             def try_unqueue():
@@ -424,7 +426,7 @@ class B14RollupAndSweepTest(TempDBTestCase):
 
         try:
             with patch.object(summarizer, "_accumulate", stop_during_the_reads):
-                with self.assertRaises(db.DatabaseClosed):
+                with self.assertRaises(summarizer.DatabaseClosed):
                     summarizer.summarize_days(None, background=True)
         finally:
             db._shutdown.clear()
