@@ -62,6 +62,9 @@ acquire_lock_dir() {
     return 0
   fi
   lock_pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+  # Only a flock holder writes a token. This process holds the flock, so the
+  # writer is gone, even when a new process has its PID (after a reboot).
+  [ -f "$LOCK/token" ] && lock_pid=0
   case "$lock_pid" in
     "")
       # Fresh empty lock dir (<=1 min) may belong to an older client in flight.

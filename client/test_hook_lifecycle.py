@@ -197,7 +197,6 @@ class SelfUpdaterLifecycleTest(_ShellFixture):
         lock_dir = self.hooks_dir / ".update-lock"
         lock_dir.mkdir(parents=True)
         (lock_dir / "pid").write_text(f"{holder.pid}\n")
-        (lock_dir / "token").write_text("live-owner-token\n")
         old = 1_700_000_000  # far older than 10 min
         os.utime(lock_dir, (old, old))
 
@@ -214,7 +213,36 @@ class SelfUpdaterLifecycleTest(_ShellFixture):
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertFalse(ran_marker.exists(), "live lock holder must block second updater")
         self.assertTrue(lock_dir.exists(), "live lock must not be deleted")
-        self.assertEqual((lock_dir / "token").read_text().strip(), "live-owner-token")
+        self.assertEqual((lock_dir / "pid").read_text().strip(), str(holder.pid))
+
+    def test_lock_left_by_a_killed_updater_is_reclaimed_when_its_pid_is_reused(self):
+        """A lock dir with a token comes from an updater that held the flock.
+        This run holds the flock now, so that updater is gone: a live process
+        with the same PID (after a reboot) must not stop updates for good."""
+        sha = "2" * 40
+        ran_marker = self.tmp / "installer-ran-reused-pid"
+        api_uri, tar_uri = self._make_update_fixture(
+            sha,
+            f"#!/usr/bin/env bash\ntouch {json.dumps(str(ran_marker))}\nexit 0\n",
+        )
+        lock_dir = self.hooks_dir / ".update-lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "pid").write_text(f"{os.getpid()}\n")
+        (lock_dir / "token").write_text("killed-updater\n")
+
+        proc = subprocess.run(
+            [SH, str(UPDATER_SRC)],
+            capture_output=True,
+            text=True,
+            env=self._base_env({
+                "TOKENFOLD_UPDATE_API": api_uri,
+                "TOKENFOLD_UPDATE_TARBALL_BASE": tar_uri,
+            }),
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue(ran_marker.exists(), "a reused PID must not wedge self-updates")
+        self.assertFalse(lock_dir.exists())
 
     def test_dead_pid_lock_is_reclaimed_and_cleaned_up(self):
         """TF-26 Conflict 3b: lock held by a crashed (dead) PID is reclaimed cleanly."""
