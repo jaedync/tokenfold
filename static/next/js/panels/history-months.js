@@ -88,20 +88,24 @@ export default {
     const body = h('div', { class: 'mo-body' });
     el.append(head.el, lead, state, body);
     let span = 'recent', picked = null, seen = null, scrolledKey = null;
-    let pinnedToEnd = true, boundMc = null, lastMaxScroll = 0;
+    let pinnedToEnd = true, boundMc = null, lastMaxScroll = 0, lastLeft = 0;
 
     function syncScroll(mc) {
       if (!mc) return;
       const max = Math.max(0, mc.scrollWidth - mc.clientWidth);
       if (pinnedToEnd && max > 0) mc.scrollLeft = max;
       lastMaxScroll = max;
+      lastLeft = Math.min(mc.scrollLeft, max);
     }
 
     const onScroll = () => {
       if (!boundMc) return;
       const max = Math.max(0, boundMc.scrollWidth - boundMc.clientWidth);
-      // Ignore layout-driven scroll clamps during rotation; ResizeObserver snaps those.
-      if (max !== lastMaxScroll) return;
+      // Only the user's scrolls move the pin. A layout also moves the chart when it clamps
+      // the scroll. Its event can come before syncScroll has the new width, or after it
+      // with the position that syncScroll already stored.
+      if (max !== lastMaxScroll || Math.abs(boundMc.scrollLeft - lastLeft) < 1) return;
+      lastLeft = boundMc.scrollLeft;
       if (max > 0) pinnedToEnd = boundMc.scrollLeft >= max - 4;
     };
 
@@ -109,9 +113,8 @@ export default {
     // A rotation can lay the chart out wide and narrow again inside one frame. That
     // clamps scrollLeft to 0, but the size ends unchanged, so the observer stays quiet.
     // The window's resize event comes before the clamp's scroll event: pin again here,
-    // or onScroll reads the clamp as a swipe. After a swipe, leave the new width to the
-    // observer: onScroll must ignore the clamp, or a clamp to the end pins the chart.
-    const onResize = () => { if (pinnedToEnd) syncScroll(boundMc); };
+    // or onScroll reads the clamp as a swipe.
+    const onResize = () => syncScroll(boundMc);
     window.addEventListener('resize', onResize);
 
     function bindChart(mc) {

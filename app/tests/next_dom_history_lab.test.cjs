@@ -362,6 +362,23 @@ const {check, finish} = createRunner();
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
         const [swiped, end] = await page.evaluate(() => { const m = document.querySelector('.mo-chart'); return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]; });
         assert.ok(swiped <= 120 && swiped < end, `a manual swipe must survive a rotation, at ${swiped} of ${end}`);
+        // The same clamp with the other event order: the observer stores the new width first,
+        // and the clamp's scroll event comes in the next frame.
+        const late = await page.evaluate(async () => {
+          const m = document.querySelector('.mo-chart');
+          const frames = async () => { for (let i = 0; i < 3; i += 1) await new Promise(requestAnimationFrame); };
+          const seen = [];
+          const ro = new ResizeObserver(() => seen.push('observer'));
+          ro.observe(m); m.scrollLeft = 120; await frames(); seen.length = 0;
+          m.addEventListener('scroll', () => seen.push('scroll'));
+          m.style.width = `${m.scrollWidth - 25}px`; await frames();
+          const order = seen.join(' '), max = m.scrollWidth - m.clientWidth;
+          m.style.width = ''; await frames(); ro.disconnect();
+          return {order, max, end: [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]};
+        });
+        assert.equal(late.order, 'observer scroll', 'the observer runs before the scroll event');
+        assert.ok(late.max > 0 && late.max < 120, `the new width clamps the scroll: ${JSON.stringify(late)}`);
+        assert.ok(late.end[0] <= 120 && late.end[0] < late.end[1], `a late clamp event must not pin the chart: ${JSON.stringify(late)}`);
         // Manual scroll away from the right edge stays preserved when picking a visible bar.
         await page.evaluate(() => {
           const m = document.querySelector('.mo-chart');
