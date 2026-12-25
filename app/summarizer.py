@@ -32,43 +32,65 @@ def _reported_cost_parts(
     return (*parts, residual)
 
 
-def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
+def _accumulate(conn, days: list[str], placeholders: str, account: str,
+                all_days: bool = False) -> dict:
     """Build per-day accumulators for a single account.
 
     Returns day_data: dict[str, dict] keyed by day string, with the same
     structure as before (model/project/machine/tool/prompt_model/gen + scalars).
     Every events query is scoped to the given account via
     AND COALESCE(account_email,'unknown') = ?
-    tool_uses queries are scoped via the account's session_ids.
+    tool_uses queries are scoped via events.uuid so tool rows whose session had
+    events on an earlier day still count on single-day rollups.
     """
     acct_filter = "AND COALESCE(account_email,'unknown') = ?"
     # Meridian's SDK copies of Pi sessions, and Claude Code sessions with no
     # reply, are not activity. Cost (Q1) keeps the per-row dedupe instead.
     activity = counts_as_activity('events')
 
-    # ── Tool counts per day — scoped to account's sessions ──
-    # tool_uses has no account_email; scope via session_id subquery.
-    session_subq = (
-        f"AND session_id IN ("
-        f"SELECT session_id FROM events "
-        f"WHERE COALESCE(account_email,'unknown') = ? AND day IN ({placeholders})"
-        f")"
-    )
+    # ── Tool counts and machine tool calls per day — scoped via events.uuid ──
     daily_tool_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     daily_tool_totals: dict[str, int] = defaultdict(int)
+    daily_machine_tools: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for r in conn.execute(
-        f"SELECT day, name, COUNT(*) as cnt FROM tool_uses "
-        f"WHERE day IN ({placeholders}) {session_subq} "
-        f"AND {counts_as_activity('tool_uses')} GROUP BY day, name",
-        days + [account] + days,
+        f"SELECT t.day, t.name, t.source_machine, COUNT(*) as cnt "
+        f"FROM tool_uses AS t "
+        f"JOIN events AS e ON e.uuid = t.event_uuid "
+        f"WHERE t.day IN ({placeholders}) "
+        f"AND COALESCE(e.account_email,'unknown') = ? "
+        f"AND {counts_as_activity('t')} "
+        f"GROUP BY t.day, t.name, t.source_machine",
+        days + [account],
     ):
-        daily_tool_counts[r["day"]][r["name"]] = r["cnt"]
-        daily_tool_totals[r["day"]] += r["cnt"]
+        d = r["day"]
+        cnt = r["cnt"]
+        daily_tool_counts[d][r["name"]] += cnt
+        daily_tool_totals[d] += cnt
+        daily_machine_tools[d][r["source_machine"]] += cnt
 
     # ── Q1: Token dedup per request_id, scoped to account + target days ──
+    # Assign each request deterministically to MIN(day) (the day of its first
+    # chunk). For partial-day rollups, aggregate across all chunks of every
+    # request touching `days` so a midnight-crossing request is never counted
+    # on both D-1 and D.
+    q1_base_where = (
+        f"type='assistant' AND model IS NOT NULL AND model != '<synthetic>' "
+        f"AND request_id IS NOT NULL AND {canonical_assistant_predicate()} "
+    )
+    if all_days:
+        q1_where = f"{q1_base_where} AND day IN ({placeholders}) {acct_filter}"
+        q1_params = days + [account]
+    else:
+        q1_where = (
+            f"{q1_base_where} {acct_filter} AND request_id IN ("
+            f"SELECT DISTINCT request_id FROM events "
+            f"WHERE {q1_base_where} AND day IN ({placeholders}) {acct_filter}"
+            f")"
+        )
+        q1_params = [account] + days + [account]
     requests = conn.execute(
         f"SELECT request_id, COALESCE(project_dir,'unknown') as project_dir, "
-        f"source_machine, session_id, day, model, provider, source_client, is_sidechain, agent_id, "
+        f"source_machine, session_id, MIN(day) as day, model, provider, source_client, is_sidechain, agent_id, "
         f"speed, inference_geo, ({ENTERPRISE_PRED}) as is_ent, "
         f"MAX(input_tokens) as inp, MAX(output_tokens) as out, "
         f"MAX(cache_creation_tokens) as cc, MAX(cache_read_tokens) as cr, "
@@ -79,11 +101,9 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
         f"MAX(reported_cost_total) as reported_total, "
         f"MIN(ts_epoch) as first_ts, MAX(ts_epoch) as last_ts "
         f"FROM events "
-        f"WHERE type='assistant' AND model IS NOT NULL AND model != '<synthetic>' "
-        f"AND request_id IS NOT NULL AND {canonical_assistant_predicate()} "
-        f"AND day IN ({placeholders}) {acct_filter} "
+        f"WHERE {q1_where} "
         f"GROUP BY request_id, provider, source_client",
-        days + [account],
+        q1_params,
     ).fetchall()
 
     # Per-day accumulators
@@ -209,15 +229,11 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
         if r["day"] in day_data:
             day_data[r["day"]]["machine"][r["source_machine"]]["prompts"] += r["cnt"]
 
-    # ── Machine tool calls per day — scoped to account's sessions ──
-    for r in conn.execute(
-        f"SELECT day, source_machine, COUNT(*) as cnt "
-        f"FROM tool_uses WHERE day IN ({placeholders}) {session_subq} "
-        f"AND {counts_as_activity('tool_uses')} GROUP BY day, source_machine",
-        days + [account] + days,
-    ):
-        if r["day"] in day_data:
-            day_data[r["day"]]["machine"][r["source_machine"]]["tool_calls"] += r["cnt"]
+    # ── Machine tool calls per day — already gathered in the single tool_uses query ──
+    for d, mach_counts in daily_machine_tools.items():
+        if d in day_data:
+            for machine, cnt in mach_counts.items():
+                day_data[d]["machine"][machine]["tool_calls"] += cnt
 
     # ── Q4: Prompt→model attribution ──
     pending_prompts = 0
@@ -247,38 +263,43 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
             pending_prompts = 0
 
     # ── Q5: Main session active time gaps ──
-    # For day-boundary accuracy, also fetch the last event before the earliest
-    # target day for each session that spans the boundary.
-    earliest_day = min(days)
-    prev_day = (datetime.strptime(earliest_day, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+    # For day-boundary accuracy, fetch the last event on any missing previous
+    # day for each session that spans a midnight boundary.
+    days_set = set(days)
+    prev_days = (
+        [] if all_days else sorted({
+            (datetime.strptime(d, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            for d in days
+        } - days_set)
+    )
 
     # Antigravity model counters do not measure prompt or tool timing.
-    target_sessions = conn.execute(
-        f"SELECT DISTINCT session_id FROM events "
-        f"WHERE is_sidechain=0 AND agent_id IS NULL AND type IN ('user','assistant') "
-        f"AND source_client != 'antigravity' "
-        f"AND day IN ({placeholders}) AND {activity} {acct_filter}",
-        days + [account],
-    ).fetchall()
-    target_session_ids = {r["session_id"] for r in target_sessions}
-
-    # Build context: last event per session from the day before earliest target
-    session_context: dict[str, dict] = {}
-    if target_session_ids:
-        ctx_placeholders = ",".join("?" for _ in target_session_ids)
-        for r in conn.execute(
-            f"SELECT session_id, project_dir, day, ts_epoch, type, model, provider, source_client, "
-            f"has_tool_use, has_tool_result "
-            f"FROM events "
-            f"WHERE is_sidechain=0 AND agent_id IS NULL "
-            f"AND type IN ('user','assistant') "
-            f"AND day = ? AND session_id IN ({ctx_placeholders}) "
-            f"AND {activity} AND COALESCE(account_email,'unknown') = ? "
-            f"ORDER BY session_id, ts_epoch",
-            [prev_day] + list(target_session_ids) + [account],
-        ):
-            # Keep overwriting — last event per session on prev_day
-            session_context[r["session_id"]] = dict(r)
+    session_context: dict[tuple[str, str], dict] = {}
+    if prev_days:
+        target_sessions = conn.execute(
+            f"SELECT DISTINCT session_id FROM events "
+            f"WHERE is_sidechain=0 AND agent_id IS NULL AND type IN ('user','assistant') "
+            f"AND source_client != 'antigravity' "
+            f"AND day IN ({placeholders}) AND {activity} {acct_filter}",
+            days + [account],
+        ).fetchall()
+        target_session_ids = {r["session_id"] for r in target_sessions}
+        if target_session_ids:
+            ctx_placeholders = ",".join("?" for _ in target_session_ids)
+            prev_ph = ",".join("?" for _ in prev_days)
+            for r in conn.execute(
+                f"SELECT session_id, project_dir, day, ts_epoch, type, model, provider, source_client, "
+                f"has_tool_use, has_tool_result "
+                f"FROM events "
+                f"WHERE is_sidechain=0 AND agent_id IS NULL "
+                f"AND type IN ('user','assistant') "
+                f"AND day IN ({prev_ph}) AND session_id IN ({ctx_placeholders}) "
+                f"AND {activity} AND COALESCE(account_email,'unknown') = ? "
+                f"ORDER BY session_id, ts_epoch",
+                prev_days + list(target_session_ids) + [account],
+            ):
+                # Keep overwriting — last event per (session, prev_day)
+                session_context[(r["session_id"], r["day"])] = dict(r)
 
     prev_main = None
     for r in conn.execute(
@@ -292,8 +313,16 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
         days + [account],
     ):
         if prev_main is None or prev_main["session_id"] != r["session_id"]:
-            # Seed with context from previous day if available
-            prev_main = session_context.get(r["session_id"])
+            if session_context:
+                pday = (datetime.strptime(r["day"], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+                prev_main = session_context.get((r["session_id"], pday))
+            else:
+                prev_main = None
+        elif session_context and prev_main["day"] != r["day"]:
+            pday = (datetime.strptime(r["day"], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            ctx = session_context.get((r["session_id"], pday))
+            if ctx is not None and ctx["ts_epoch"] > prev_main["ts_epoch"]:
+                prev_main = ctx
 
         if prev_main and prev_main["session_id"] == r["session_id"]:
             gap = r["ts_epoch"] - prev_main["ts_epoch"]
@@ -330,6 +359,29 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
         prev_main = dict(r)
 
     # ── Q6: Subagent active time gaps ──
+    agent_context: dict[tuple[str, str], dict] = {}
+    if prev_days:
+        target_agents = conn.execute(
+            f"SELECT DISTINCT agent_id FROM events "
+            f"WHERE agent_id IS NOT NULL AND type IN ('user','assistant') "
+            f"AND day IN ({placeholders}) AND {activity} {acct_filter}",
+            days + [account],
+        ).fetchall()
+        target_agent_ids = {r["agent_id"] for r in target_agents}
+        if target_agent_ids:
+            aid_ph = ",".join("?" for _ in target_agent_ids)
+            prev_ph = ",".join("?" for _ in prev_days)
+            for r in conn.execute(
+                f"SELECT agent_id, day, ts_epoch, type, model, provider, source_client "
+                f"FROM events "
+                f"WHERE agent_id IS NOT NULL AND type IN ('user','assistant') "
+                f"AND day IN ({prev_ph}) AND agent_id IN ({aid_ph}) "
+                f"AND {activity} {acct_filter} "
+                f"ORDER BY agent_id, ts_epoch",
+                prev_days + list(target_agent_ids) + [account],
+            ):
+                agent_context[(r["agent_id"], r["day"])] = dict(r)
+
     agent_ids_seen: dict[str, set] = defaultdict(set)
     prev_sub = None
     for r in conn.execute(
@@ -340,6 +392,18 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
         f"ORDER BY agent_id, ts_epoch",
         days + [account],
     ):
+        if prev_sub is None or prev_sub["agent_id"] != r["agent_id"]:
+            if agent_context:
+                pday = (datetime.strptime(r["day"], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+                prev_sub = agent_context.get((r["agent_id"], pday))
+            else:
+                prev_sub = None
+        elif agent_context and prev_sub["day"] != r["day"]:
+            pday = (datetime.strptime(r["day"], "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+            ctx = agent_context.get((r["agent_id"], pday))
+            if ctx is not None and ctx["ts_epoch"] > prev_sub["ts_epoch"]:
+                prev_sub = ctx
+
         if prev_sub and prev_sub["agent_id"] == r["agent_id"]:
             gap = r["ts_epoch"] - prev_sub["ts_epoch"]
             if 0 < gap < IDLE_THRESHOLD_S:
@@ -361,7 +425,7 @@ def _accumulate(conn, days: list[str], placeholders: str, account: str) -> dict:
                                 cm, r["provider"], r["source_client"])
                     if gap_model:
                         day_data[d]["model"][gap_model]["active_s"] += gap
-        prev_sub = r
+        prev_sub = dict(r)
 
     for d in days:
         if d in day_data:
@@ -462,7 +526,8 @@ def _background_txn():
 
 
 def _summarize(conn, days, txn):
-    if days is None:
+    all_days = days is None
+    if all_days:
         days = [r["day"] for r in conn.execute(
             "SELECT DISTINCT day FROM events ORDER BY day"
         )]
@@ -489,6 +554,20 @@ def _summarize(conn, days, txn):
     for r in acct_day_rows:
         day_acct_meta[(r["day"], r["acct"])] = (r["plan"], r["org"], r["org_type"], r["org_uuid"])
         accounts_set.add(r["acct"])
+    # Include any account whose only activity on a target day is a cross-day tool row.
+    for r in conn.execute(
+        f"SELECT t.day, COALESCE(e.account_email,'unknown') AS acct, "
+        f"MAX(e.plan) AS plan, MAX(e.org_name) AS org, "
+        f"MAX(e.org_type) AS org_type, MAX(e.org_uuid) AS org_uuid "
+        f"FROM tool_uses AS t "
+        f"JOIN events AS e ON e.uuid = t.event_uuid "
+        f"WHERE t.day IN ({placeholders}) GROUP BY t.day, acct",
+        days,
+    ):
+        key = (r["day"], r["acct"])
+        if key not in day_acct_meta:
+            day_acct_meta[key] = (r["plan"], r["org"], r["org_type"], r["org_uuid"])
+        accounts_set.add(r["acct"])
     accounts = list(accounts_set)
 
     if not accounts:
@@ -503,7 +582,7 @@ def _summarize(conn, days, txn):
     rows = []
 
     for account in accounts:
-        day_data = _accumulate(conn, days, placeholders, account)
+        day_data = _accumulate(conn, days, placeholders, account, all_days)
         for d in days:
             dd = day_data.get(d)
             if dd is None:

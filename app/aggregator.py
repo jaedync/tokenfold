@@ -25,7 +25,7 @@ from .db import checkpoint_wal, get_conn, read_conn, shutting_down
 from .event_dedupe import canonical_assistant_predicate, counts_as_activity
 from .pricing import (
     ANTIGRAVITY_DISPLAY, MODEL_BENCHMARKS, MODEL_ORDER, WEB_SEARCH_PER_1K, compute_cost,
-    REPORTED_COST_SUM_SQL, display_model, display_model_for_row, effective_geo,
+    REPORTED_COST_SUM_SQL, display_model_for_row, effective_geo,
     get_pricing, is_priced, load_pricing, reported_cost,
     model_sort_key,
 )
@@ -457,11 +457,6 @@ def _tiered_cw_parts(cw, c1h, p):
     cw = cw or 0
     c1h = min(c1h or 0, cw)
     return ((cw - c1h) * p[2] / 1e6, c1h * p[0] * 2.0 / 1e6)
-
-
-def _tiered_cw_cost(cw, c1h, p):
-    c5, c1 = _tiered_cw_parts(cw, c1h, p)
-    return c5 + c1
 
 
 def _summary_model_identity(name: str) -> tuple[str, str]:

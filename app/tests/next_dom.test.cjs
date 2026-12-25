@@ -600,6 +600,49 @@ const text = (page, sel) => page.locator(sel).first().innerText();
       assert.deepEqual(errors, []);
       await context.close();
     });
+
+    await check('exchange: cache read band clamps to bar without horizontal overflow', async () => {
+      for (const cw of [
+        {value: 9.19, lo: 0.23, hi: 18.0},
+        {value: 9.19, lo: 5.0, hi: 18.0},
+        {value: -0.2, lo: -0.5, hi: 0.4},
+      ]) {
+        const override = (name, body) => (name === 'limit-rate' ? {...body, cache_read_weight: cw} : null);
+        const {page, errors, context} = await open(browser, {viewport: {width: 390, height: 844}, url: '/next?mock=1&scope=personal', fixtureOverride: override});
+        await page.waitForSelector('.p-exchange .ex-block .band');
+        const metrics = await page.evaluate(() => {
+          const blocks = [...document.querySelectorAll('.p-exchange .ex-block')];
+          const cacheBlock = blocks.find(b => b.querySelector('.kicker')?.textContent === 'Cache reads');
+          const band = cacheBlock.querySelector('.band');
+          const u = band.querySelector('u');
+          const b = band.querySelector('b');
+          const br = band.getBoundingClientRect();
+          const ur = u.getBoundingClientRect();
+          const mr = b.getBoundingClientRect();
+          return {
+            scrollWidth: document.documentElement.scrollWidth,
+            clientWidth: document.documentElement.clientWidth,
+            bandLeft: br.left,
+            bandRight: br.right,
+            uLeft: ur.left,
+            uRight: ur.right,
+            bLeft: mr.left,
+            bRight: mr.right,
+            bigText: cacheBlock.querySelector('.ex-v').textContent,
+            bodyText: cacheBlock.querySelector('.ex-text').textContent,
+          };
+        });
+        assert.ok(metrics.scrollWidth <= metrics.clientWidth, `horizontal overflow ${metrics.scrollWidth} > ${metrics.clientWidth} for ${JSON.stringify(cw)}`);
+        assert.ok(metrics.uLeft >= metrics.bandLeft - 0.5 && metrics.uRight <= metrics.bandRight + 0.5, `band u overflow: ${JSON.stringify(metrics)}`);
+        assert.ok(metrics.bLeft >= metrics.bandLeft - 2 && metrics.bRight <= metrics.bandRight + 2, `marker b overflow: ${JSON.stringify(metrics)}`);
+        if (cw.value === 9.19) {
+          assert.match(metrics.bigText, /9\.19/, metrics.bigText);
+          assert.match(metrics.bodyText, /919%/, metrics.bodyText);
+        }
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    });
   } finally {
     await browser.close();
   }

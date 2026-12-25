@@ -22,9 +22,19 @@ function zonedParts(epoch, tz) {
   return { dow, hour: Number(get('hour')) % 24 };
 }
 
-const bandEl = (lo, hi, value, max) => h('span', { class: 'band' },
-  f.missing(lo) || f.missing(hi) ? null : h('u', { style: { left: `${lo / max * 100}%`, width: `${Math.max(0.5, (hi - lo) / max * 100)}%` } }),
-  f.missing(value) ? null : h('b', { style: { left: `${Math.min(100, value / max * 100)}%` } }));
+const clampPct = (v, max) => (max > 0 ? Math.max(0, Math.min(100, v / max * 100)) : 0);
+
+function bandEl(lo, hi, value, max) {
+  let range = null;
+  if (!f.missing(lo) && !f.missing(hi)) {
+    const left = clampPct(Math.min(lo, hi), max);
+    const right = clampPct(Math.max(lo, hi), max);
+    const width = Math.min(100, Math.max(0.5, right - left));
+    range = h('u', { style: { left: `${Math.min(left, 100 - width)}%`, width: `${width}%` } });
+  }
+  const marker = f.missing(value) ? null : h('b', { style: { left: `${clampPct(value, max)}%` } });
+  return h('span', { class: 'band' }, range, marker);
+}
 
 function sizeBlock(d) {
   const seven = d.usd_per_point && d.usd_per_point.seven_day;
