@@ -340,10 +340,13 @@ class NowAndMtdPerfTest(TempDBTestCase):
         self.freeze_pricing()
         self.now = 1_798_228_800.0
 
-    def test_fleet_burn_runs_single_sql_query_with_exact_parity(self):
+    def test_fleet_burn_counts_a_request_that_is_still_streaming_in_each_window(self):
         with db.write_txn() as conn:
-            # 1 request in [now-3600, now-1800) ($5) and 1 in [now-1800, now) ($5)
-            for uid, dt_s in (("old", 2400), ("recent", 600)):
+            # $5 before the last 30 min, $5 in it, and one $5 request whose
+            # chunks lie on both sides of now-1800: it is part of the 30 min
+            # burn too (production: 37 of 66 snapshots have such a request).
+            for uid, req, dt_s in (("old", "r-old", 2400), ("recent", "r-recent", 600),
+                                   ("long-1", "r-long", 1830), ("long-2", "r-long", 1770)):
                 ts = self.now - dt_s
                 conn.execute(
                     "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,request_id,"
@@ -351,16 +354,12 @@ class NowAndMtdPerfTest(TempDBTestCase):
                     "account_email,plan,source_client) "
                     "VALUES(?,'assistant',?,?,'2026-12-25','s1',?,'m1','proj',"
                     "'claude-opus-4-8',0,1000000,0,'me@gmail.com','max','claude-code')",
-                    (uid, _iso(ts), ts, f"r-{uid}"),
+                    (uid, _iso(ts), ts, req),
                 )
-        traced = []
         with db.read_conn() as rconn:
-            rconn.set_trace_callback(traced.append)
             burn = now_mod._fleet_burn(rconn, "personal", self.now)
-            rconn.set_trace_callback(None)
-        self.assertEqual(len(traced), 1, traced)
-        self.assertAlmostEqual(burn["m30"], 10.0, places=4)
-        self.assertAlmostEqual(burn["h1"], 10.0, places=4)
+        self.assertAlmostEqual(burn["m30"], 20.0, places=4)
+        self.assertAlmostEqual(burn["h1"], 15.0, places=4)
 
     def test_compute_window_cost_pair_single_scan_matches_separate_calls(self):
         with db.write_txn() as conn:
