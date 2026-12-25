@@ -46,6 +46,15 @@ function packLane(list, g, labelOf, coarse) {
   return { rows, place: [...place.filter((p) => p.over), ...place.filter((p) => !p.over)] };
 }
 
+// The tap area of a bar on a touch screen. The areas of a lane go below all
+// of its bars: when sessions share a row, a visible bar wins over the area of
+// its neighbour.
+function hitArea(p, top, ctx) {
+  const w = Math.max(3, p.x1 - p.x0), hitW = Math.max(HIT_COARSE, w);
+  const x = Math.max(0, Math.min(Math.max(0, ctx.g.W - hitW), p.x0 + w / 2 - hitW / 2));
+  return svg('rect', { class: 's-hit', 'data-hit': p.s.id, 'data-key': `hit:${p.s.id}`, x, y: top, width: hitW, height: ROW_COARSE, fill: 'transparent' });
+}
+
 function sessionG(p, top, ctx) {
   const { s } = p;
   const col = ctx.c.color(s.model);
@@ -54,11 +63,6 @@ function sessionG(p, top, ctx) {
   const g = svg('g', { class: `tl-sess${p.ok ? '' : ' is-dim'}${ctx.sel === s.id ? ' is-sel' : ''}`, 'data-sid': s.id, 'data-key': s.id,
     tabindex: p.ok && ctx.tabStop === s.id ? 0 : -1, role: 'button', 'aria-hidden': p.ok ? null : 'true',
     'aria-label': `${sessionName(s)}, ${s.machine}, ${money(p.total)}, ${plural(s.runs.length, 'subagent')}` });
-  if (ctx.coarse && p.ok) {
-    const hitW = Math.max(HIT_COARSE, w);
-    const hitX = Math.max(0, Math.min(Math.max(0, ctx.g.W - hitW), p.x0 + w / 2 - hitW / 2));
-    g.append(svg('rect', { class: 's-hit', x: hitX, y: top, width: hitW, height: ROW_COARSE, fill: 'transparent' }));
-  }
   g.append(svg('rect', { class: 's-bar', x: p.x0, y: base - hgt, width: w, height: hgt, fill: col.fill, stroke: w > 5 ? ctx.tc.ruleInk : null, 'stroke-width': w > 5 ? 1 : null }));
   if (s.live) g.append(svg('rect', { class: 'live-cap', x: p.x1 - 2, y: base - hgt - 3, width: 4, height: hgt + 6, fill: ctx.tc.red }));
   if (ctx.threads) {
@@ -175,6 +179,7 @@ export default {
         const { rows, place } = packLane(list, g, labelOf, coarse);
         const laneH = Math.max(64, rows.length * rowH + PAD * 2);
         let laneCost = 0, laneN = 0;
+        if (coarse) body.push(...place.filter((p) => p.ok).map((p) => hitArea(p, y + PAD + p.r * rowH, cctx)));
         for (const p of place) {
           if (p.ok) { laneN += 1; shown += 1; laneCost += p.total; runs += p.s.runs.length; }
           body.push(sessionG(p, y + PAD + p.r * rowH, cctx));
@@ -218,7 +223,8 @@ export default {
     });
     scroll.addEventListener('pointerleave', () => tip.hide());
     scroll.addEventListener('click', (ev) => {
-      const gEl = ev.target.closest('.tl-sess');
+      const hit = ev.target.dataset.hit;
+      const gEl = hit ? scroll.querySelector(`.tl-sess[data-sid="${CSS.escape(hit)}"]`) : ev.target.closest('.tl-sess');
       if (gEl && !gEl.classList.contains('is-dim')) { tip.hide(); openSession(store, gEl.dataset.sid, gEl); }
     });
     const STEP = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 };

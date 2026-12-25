@@ -420,6 +420,20 @@ def sessions_without_reply(conn: sqlite3.Connection, session_ids: set[str]) -> s
     return set(ids) - have
 
 
+def request_days(conn: sqlite3.Connection, request_ids: set[str]) -> set[str]:
+    """Every day that has a chunk of these requests. A request counts on the
+    day of its first chunk (summarizer Q1), so a chunk that lands after
+    midnight changes the rollup of the day before."""
+    ids = sorted(request_ids)
+    days: set[str] = set()
+    for offset in range(0, len(ids), _MESSAGE_ID_BATCH):
+        batch = ids[offset:offset + _MESSAGE_ID_BATCH]
+        days.update(row[0] for row in conn.execute(
+            f"SELECT DISTINCT day FROM events WHERE request_id IN "
+            f"({','.join('?' for _ in batch)})", batch))
+    return days
+
+
 def session_days(conn: sqlite3.Connection, session_ids: set[str]) -> set[str]:
     """Every day a session touched: a new twin changes all of its rollups."""
     ids = sorted(session_ids)

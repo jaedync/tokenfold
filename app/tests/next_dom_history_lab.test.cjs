@@ -300,6 +300,35 @@ const sideways = page => page.evaluate(() => document.documentElement.scrollWidt
         }
       }
     });
+
+    await check('phone: Lab columns stay in their panel and the month chart returns to the newest month', async () => {
+      const phone = {viewport: {width: 393, height: 659}, hasTouch: true, isMobile: true};
+      {
+        const {page, errors, context} = await open(browser, {...phone, url: '/next?mock=1&scope=personal#lab'});
+        await page.waitForSelector('.p-lab-bench .hr-tbl');
+        const spill = await page.evaluate(() => [...document.querySelectorAll('.bh-col')].map((c) =>
+          Math.max(...[...c.children].map((k) => k.getBoundingClientRect().right)) - c.getBoundingClientRect().right));
+        assert.ok(spill.every((s) => s <= 0.5), `Lab column spill ${spill}`);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+      {
+        const {page, errors, context} = await open(browser, {...phone, url: '/next?mock=1&scope=personal#history',
+          fixtureOverride: (name, data) => (/spend-history/.test(name) && /enterprise|work/.test(name) ? {...data, months: []} : null)});
+        await page.waitForSelector('.mo-chart');
+        const left = () => page.evaluate(() => { const m = document.querySelector('.mo-chart'); return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]; });
+        const [at, max] = await left();
+        assert.ok(max > 0 && at === max, `starts at the newest month, ${at} of ${max}`);
+        // The work scope has no months, so the chart leaves the page.
+        await page.tap('.seg [data-scope="enterprise"]');
+        await page.waitForSelector('.mo-chart', {state: 'detached'});
+        await page.tap('.seg [data-scope="personal"]');
+        await page.waitForSelector('.mo-chart');
+        assert.deepEqual(await left(), [max, max], 'back at the newest month');
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    });
   } finally {
     await browser.close();
   }

@@ -91,9 +91,9 @@ export default {
         work ? ' The billing meter has the billed amount.' : '');
       const line = feedLine(s.spendHistory, 'the monthly spend');
       patch(state, line, staleNote(s.spendHistory, nowFrom(s)));
-      if (line) { patch(body); return; }
+      if (line) { patch(body); scrolledKey = null; return; }
       const months = (dataOf(s.spendHistory).months || []).filter((m) => m && m.month);
-      if (!months.length) { patch(body, stateLine('No spend is recorded yet.')); return; }
+      if (!months.length) { patch(body, stateLine('No spend is recorded yet.')); scrolledKey = null; return; }
       range.el.hidden = months.length <= RECENT;
       const shown = span === 'all' ? months : months.slice(-RECENT);
       const { series, providers, rows } = buildSeries(shown);

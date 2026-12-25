@@ -21,7 +21,7 @@ from .claude_usage import parse_claude_usage
 from .pi_price_check import apply_to_row as apply_pi_price_check
 from .event_dedupe import (flag_new_pi_copies, matching_claude_days,
                            matching_pi_days, pi_copy_key,
-                           record_mirror_sessions, session_days,
+                           record_mirror_sessions, request_days, session_days,
                            sessions_without_reply)
 from .models import (AntigravityIngestRequest, AntigravityIngestResponse,
                      BackfillRequest, CursorState, IngestRequest, IngestResponse,
@@ -442,6 +442,7 @@ def ingest(req: IngestRequest):
     touched_days: set[str] = set()
     sig_days: set[str] = set()
     message_ids: set[str] = set()
+    request_ids: set[str] = set()
     reply_sessions: set[str] = set()
 
     event_rows = []
@@ -473,6 +474,8 @@ def ingest(req: IngestRequest):
             sig_days.add(row["day"])
         if isinstance(row["message_id"], str):
             message_ids.add(row["message_id"])
+        if row["type"] == "assistant" and isinstance(row["request_id"], str):
+            request_ids.add(row["request_id"])
         if (row["type"] == "assistant" and row["session_id"]
                 and row["model"] != "<synthetic>"):
             reply_sessions.add(row["session_id"])
@@ -542,6 +545,7 @@ def ingest(req: IngestRequest):
         try:
             if accepted > 0:
                 touched_days.update(matching_pi_days(get_conn(), message_ids))
+                touched_days.update(request_days(get_conn(), request_ids))
                 # A session counts from its first reply, on all of its days.
                 touched_days.update(session_days(get_conn(), first_reply))
             touched_days.update(marked_days)

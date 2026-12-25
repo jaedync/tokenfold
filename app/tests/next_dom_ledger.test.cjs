@@ -286,7 +286,7 @@ const noOverflow = page => page.evaluate(() => document.documentElement.scrollWi
         await page.locator('.lo-legend .lg-item').first().click();
         await page.waitForSelector('.lc-chip button');
         const auditWithChip = await page.evaluate(() => {
-          const sels = ['.p-ledger-ctl .seg button', '.lc-quiet', '.lc-chip button', '.lo-tools .seg button', '.lg-item', '.pv-head .seg button', '.pv th button', '.pv-name', '.lt-btn', '.tl-sess:not(.is-dim)'];
+          const sels = ['.p-ledger-ctl .seg button', '.lc-quiet', '.lc-chip button', '.lo-tools .seg button', '.lg-item', '.pv-head .seg button', '.pv th button', '.pv-name', '.lt-btn', '.s-hit'];
           const smallTargets = [];
           for (const sel of sels) {
             for (const el of document.querySelectorAll(sel)) {
@@ -330,6 +330,50 @@ const noOverflow = page => page.evaluate(() => document.documentElement.scrollWi
           return out;
         });
         assert.deepEqual(drawerSmall, [], `undersized drawer targets at ${viewport.width}: ${JSON.stringify(drawerSmall)}`);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    });
+
+    await check('touch: with many parallel sessions a tap on a visible bar opens that session', async () => {
+      // More parallel sessions than rows (MAX_ROWS), so bars share rows.
+      const crowd = (l) => {
+        const top = l.sessions.filter((s) => s.start > l.to - 5 * 86400).reduce((a, b) => (b.cost_usd > a.cost_usd ? b : a));
+        const copies = Array.from({length: 16}, (_, i) => ({...top, id: `crowd-${i}`, live: false, runs: [],
+          start: top.start + i * 600, end: top.start + i * 600 + 900}));
+        return {...l, sessions: [...l.sessions, ...copies]};
+      };
+      for (const viewport of [{width: 834, height: 1194}, {width: 393, height: 659}]) {
+        const {page, errors, context} = await open(browser, {viewport, url: MOCK, ledger: crowd, hasTouch: true, isMobile: true});
+        await ready(page);
+        const audit = await page.evaluate(() => {
+          const at = (x, y) => {
+            const n = document.elementFromPoint(x, y);
+            return n?.closest('.tl-sess')?.dataset.sid ?? n?.dataset.hit;
+          };
+          const wrong = [];
+          const bars = [...document.querySelectorAll('.tl-sess:not(.is-dim) .s-bar')];
+          for (const bar of bars) {
+            bar.scrollIntoView({block: 'center', inline: 'center'});
+            const r = bar.getBoundingClientRect(), sid = bar.closest('.tl-sess').dataset.sid;
+            const got = at(r.x + r.width / 2, r.y + r.height / 2);
+            if (got !== sid) wrong.push(`${sid} -> ${got}`);
+          }
+          // A tap beside a thin bar still opens its session.
+          const thin = [...document.querySelectorAll('.s-hit')].find((n) => {
+            n.scrollIntoView({block: 'center', inline: 'center'});
+            const r = n.getBoundingClientRect();
+            return r.width < 46 && at(r.x + 3, r.y + 3) === n.dataset.hit;
+          });
+          const r = thin && thin.getBoundingClientRect();
+          return {bars: bars.length, wrong, thin: r && {sid: thin.dataset.hit, x: r.x + 3, y: r.y + 3}};
+        });
+        assert.ok(audit.bars > 16, 'crowded timeline');
+        assert.deepEqual(audit.wrong, [], `bars that open another session at ${viewport.width}`);
+        assert.ok(audit.thin, 'a thin bar with a free tap area');
+        await page.touchscreen.tap(audit.thin.x, audit.thin.y);
+        await page.waitForSelector('.drawer.is-open');
+        assert.equal(await page.locator('.tl-sess.is-sel').getAttribute('data-sid'), audit.thin.sid);
         assert.deepEqual(errors, []);
         await context.close();
       }

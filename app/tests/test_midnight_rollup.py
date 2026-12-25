@@ -123,6 +123,27 @@ class MidnightRollupTest(TempDBTestCase):
         # Total input_tokens across all days must be 1000 (never 2000 double-counted).
         self.assertEqual(sum(r["input_tokens"] for r in rows), 1000)
 
+    def test_ingest_re_rolls_the_first_day_when_a_later_chunk_lands_after_midnight(self):
+        """The last chunk has the final output tokens. The request belongs to
+        the day of its first chunk, so that day must roll again too."""
+        def push(client, uid, ts, out):
+            res = client.post("/api/ingest", headers={"X-API-Key": self.api_key}, json={
+                "machine": "m1", "project_dir": "proj", "session_file": "s1.jsonl",
+                "cursor": {"last_line_num": 0}, "account_email": "me@gmail.com", "plan": "max",
+                "events": [{"type": "assistant", "uuid": uid, "timestamp": ts,
+                            "sessionId": "s1", "requestId": "r1",
+                            "message": {"id": "msg_1", "model": "claude-opus-4-8", "content": [],
+                                        "usage": {"input_tokens": 1000, "output_tokens": out}}}]})
+            self.assertEqual((res.status_code, res.json()["accepted"]), (200, 1), res.text)
+
+        with self.client() as client:
+            push(client, "u1", "2026-12-21T05:59:50Z", 5)     # 23:59:50 on Dec 20
+            push(client, "u2", "2026-12-21T06:00:20Z", 9000)  # 00:00:20 on Dec 21
+            rows = [tuple(r) for r in db.get_conn().execute(
+                "SELECT day, input_tokens, output_tokens FROM daily_summary "
+                "WHERE input_tokens > 0 ORDER BY day")]
+        self.assertEqual(rows, [("2026-12-20", 1000, 9000)])
+
     def test_startup_backfill_matches_full_sweep_across_midnight(self):
         self._insert_midnight_crossers()
         summarizer.summarize_days(None)
