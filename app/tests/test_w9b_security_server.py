@@ -218,6 +218,16 @@ class TF01NotifyHardeningTest(unittest.TestCase):
             self.assertEqual(r2.status_code, 200)
             self.assertEqual(posted_urls, [])
 
+    def test_unusable_ha_devices_do_not_open_the_allowlist(self):
+        """HA_DEVICES names that fail the check must not mean "allow any name"."""
+        with mock.patch.object(config, "HA_URL", "http://ha.invalid"), \
+             mock.patch.object(config, "HA_TOKEN", "t"), \
+             mock.patch.object(config, "HA_DEVICES", ["Mobile-App-A"]), \
+             mock.patch.object(notify.httpx, "AsyncClient") as client:
+            errors = asyncio.run(notify._relay_to_ha({"message": "x"}, ["persistent_notification"]))
+        self.assertEqual(errors, [])
+        client.assert_not_called()
+
     def test_502_error_redacts_ha_url_and_raw_exception(self):
         internal_url = "http://192.168.99.42:8123"
 

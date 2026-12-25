@@ -244,7 +244,7 @@ async def _relay_to_ha(payload: dict, devices: list[str] | None = None):
     ))
     if devices is not None:
         validated = _validate_devices(devices) or []
-        if configured:
+        if config.HA_DEVICES:  # not `configured`: unusable names must not allow any
             allowed_set = set(configured)
             targets = [d for d in validated if d in allowed_set]
         else:
