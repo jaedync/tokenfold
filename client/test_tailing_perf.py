@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import random
 import tempfile
 import time
 import unittest
@@ -134,7 +135,8 @@ class ByteOffsetTailingTest(unittest.TestCase):
         with mock.patch.object(MOD, "open", spy_open, create=True):
             cursors = MOD.run_push_cycle(MOD.load_cursors())
         self.assertEqual(self.sent_events[-1], "tail-1")
-        self.assertEqual(sum(bytes_read), len(appended.encode("utf-8")))
+        # One more byte: the check that the saved offset is still a line start.
+        self.assertEqual(sum(bytes_read), 1 + len(appended.encode("utf-8")))
 
     def test_truncation_and_inode_rotation_reset_offset(self):
         p = self.claude_dir / "projA" / "rot.jsonl"
@@ -302,6 +304,129 @@ class ByteOffsetTailingTest(unittest.TestCase):
             MOD.watch_loop(max_iterations=2)
 
         self.assertEqual(self.sent_events, ["cold-1"])
+
+    def _run_watch_with_failing_server(self, ticks, on_sleep=None, clock_step=1.0):
+        """Run watch_loop for ticks seconds of fake time; every push fails."""
+        clock = [time.time()]
+        posts = []
+
+        def failing_push(project_dir, session_file, cursor_line, events, account):
+            posts.append((clock[0], [e["uuid"] for e in events]))
+            return None
+
+        def sleep(_s):
+            clock[0] += clock_step
+            if on_sleep:
+                on_sleep(len(posts))
+
+        with mock.patch.object(MOD, "push_batch", side_effect=failing_push), \
+             mock.patch.object(MOD.time, "time", side_effect=lambda: clock[0]), \
+             mock.patch.object(MOD, "_watch_sleep", side_effect=sleep):
+            MOD.watch_loop(max_iterations=ticks)
+        return posts
+
+    def test_failed_push_is_retried_per_rescan_not_every_tick(self):
+        """An unchanged file whose batch the server refuses (down, 401, 413)
+        must not be posted again at 1 Hz; the 60 s rescan retries it."""
+        p = self.claude_dir / "projA" / "refused.jsonl"
+        p.write_text(_event_line("r1"))
+        posts = self._run_watch_with_failing_server(ticks=185)
+        # The first tick, then the rescans at 60, 120 and 180 s.
+        self.assertEqual(len(posts), 4, f"{len(posts)} posts in 185 s")
+
+    def test_failed_push_is_retried_at_once_when_the_file_grows(self):
+        p = self.claude_dir / "projA" / "grows.jsonl"
+        p.write_text(_event_line("g1"))
+        ticks = [0]
+
+        def on_sleep(_posts):
+            ticks[0] += 1
+            if ticks[0] == 5:
+                with open(p, "a") as f:
+                    f.write(_event_line("g2"))
+
+        posts = self._run_watch_with_failing_server(ticks=10, on_sleep=on_sleep)
+        self.assertEqual([uids for _, uids in posts], [["g1"], ["g1", "g2"]])
+
+    def test_in_place_rewrite_past_the_offset_restarts_at_byte_zero(self):
+        """Same inode, larger size, but the saved offset is no longer a line
+        start (Claude Code removes a line in place, then appends): the tail
+        read would start inside an event and drop it."""
+        p = self.claude_dir / "projA" / "rewrite.jsonl"
+        p.write_text(_event_line("a1") + _event_line("a2"))
+        MOD.save_cursors(MOD.run_push_cycle(MOD.load_cursors()))
+        self.sent_events.clear()
+        ino = p.stat().st_ino
+
+        with open(p, "r+") as f:
+            f.seek(len(_event_line("a1")))
+            f.truncate()
+            f.write(_event_line("a-much-longer-id") + _event_line("a4"))
+        self.assertEqual(p.stat().st_ino, ino)
+        cursors = MOD.run_push_cycle(MOD.load_cursors())
+        self.assertEqual(self.sent_events, ["a1", "a-much-longer-id", "a4"])
+        self.assertEqual(cursors[str(p)], 3)
+
+    def test_random_event_orders_never_lose_an_event(self):
+        """Any order of whole and torn appends, refused pushes, replacements,
+        shorter rewrites and cursors of the old client delivers every complete
+        line; only a refusal, a new file or a rewrite may send one twice."""
+        for seed in range(8):
+            rng = random.Random(seed)
+            p = self.claude_dir / "projA" / f"fuzz-{seed}.jsonl"
+            p.write_bytes(b"")
+            self.sent_events.clear()
+            torn, n, may_repeat, refuse = b"", 0, False, [False]
+
+            def push(project_dir, session_file, cursor_line, events, account):
+                if refuse[0]:
+                    return None
+                self.sent_events.extend(e["uuid"] for e in events)
+                return {"accepted": len(events), "duplicates": 0}
+
+            cursors = {}
+            with mock.patch.object(MOD, "push_batch", side_effect=push), \
+                 mock.patch.object(MOD, "BATCH_SIZE", 3):
+                for step in range(40):
+                    op = rng.choice(("line", "line", "torn", "cycle", "cycle",
+                                     "refused", "replace", "shrink", "legacy"))
+                    if op in ("line", "torn"):
+                        data = torn
+                        if not torn:
+                            data = _event_line(f"{seed}-{n} é").encode()
+                            n += 1
+                        cut = rng.randrange(1, len(data)) if op == "torn" and len(data) > 1 else len(data)
+                        with open(p, "ab") as f:
+                            f.write(data[:cut])
+                        torn = data[cut:]
+                    elif op in ("cycle", "refused"):
+                        refuse[0] = op == "refused"
+                        may_repeat |= refuse[0]
+                        cursors = json.loads(json.dumps(MOD.run_push_cycle(cursors)))
+                        refuse[0] = False
+                    elif op == "replace":
+                        tmp = p.with_suffix(".new")
+                        tmp.write_bytes(p.read_bytes())
+                        os.replace(tmp, p)
+                        may_repeat = True
+                    elif op == "shrink" and not torn:
+                        cursors = MOD.run_push_cycle(cursors)
+                        lines = p.read_bytes().splitlines(keepends=True)
+                        with open(p, "r+b") as f:
+                            f.truncate(sum(map(len, lines[:len(lines) // 2])))
+                        cursors = MOD.run_push_cycle(cursors)
+                        may_repeat = True
+                    elif op == "legacy" and not torn:
+                        cursors.pop(MOD.STAT_CACHE_KEY, None)
+                if torn:
+                    with open(p, "ab") as f:
+                        f.write(torn)
+                MOD.run_push_cycle(cursors)
+            want = [f"{seed}-{i} é" for i in range(n)]
+            self.assertEqual(sorted(set(self.sent_events)), sorted(want), f"seed {seed}")
+            if not may_repeat:
+                self.assertEqual(self.sent_events, want, f"seed {seed}")
+            p.unlink()
 
 
 if __name__ == "__main__":

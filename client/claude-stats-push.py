@@ -748,14 +748,14 @@ def snapshot_sigs(paths):
     return sigs
 
 
-def hot_set_changed(paths, prev_sigs) -> bool:
-    """True if any hot file's (mtime_ns, size) signature differs from prev_sigs
-    (or is brand-new). Pure stat() — no file opens, no globbing."""
+def hot_set_changed(paths, *known_sigs) -> bool:
+    """True if any file's (mtime_ns, size) signature is in none of the known_sigs
+    maps (or is brand-new). Pure stat() — no file opens, no globbing."""
     for p in paths:
         sig = _file_sig(p)
         if sig is None:
             continue
-        if prev_sigs.get(str(p)) != sig:
+        if all(known.get(str(p)) != sig for known in known_sigs):
             return True
     return False
 
@@ -777,8 +777,9 @@ def _read_complete_tail(
     """Read only complete newline-terminated lines past the saved byte offset.
 
     Returns (start_line_num, new_line_num, new_byte_offset, complete_lines, has_partial).
-    Resets to byte 0 / line 0 when the file shrank (st_size < byte_offset) or
-    its inode changed (rotation/replacement). Upgrades legacy int-only cursors
+    Resets to byte 0 / line 0 when the file shrank (st_size < byte_offset), its
+    inode changed (rotation/replacement) or the saved offset is no longer a line
+    start (rewritten in place); the server dedups by UUID. Upgrades legacy int-only cursors
     in one pass without re-sending already-consumed lines.
     """
     byte_offset: int | None = None
@@ -822,7 +823,11 @@ def _read_complete_tail(
 
     with open(jsonl_path, "rb") as f:
         if byte_offset > 0:
-            f.seek(byte_offset)
+            f.seek(byte_offset - 1)
+            if f.read(1) != b"\n":
+                cursor_line = 0
+                byte_offset = 0
+                f.seek(0)
         raw = f.read()
 
     if not raw:
@@ -1019,6 +1024,8 @@ def watch_loop(max_iterations=None) -> None:
     push cycle. Baseline signatures come from cursors[STAT_CACHE_KEY] (never
     from post-cycle disk stats), so pre-existing unpushed events at startup,
     events appended during an HTTP upload, and failed batches are never masked.
+    A failed file is retried when it changes or at the next rescan, not every
+    tick: a server that refuses a batch would get it once a second for hours.
 
     max_iterations bounds the loop for tests; None runs forever.
     """
@@ -1027,6 +1034,7 @@ def watch_loop(max_iterations=None) -> None:
     file_proj = {str(p): pd for pd, p in files}
     hot = select_hot_set(files)
     sigs = _consumed_sigs(cursors)
+    tried = {}  # hot signatures on disk just before the last push cycle
     last_rescan = time.time()
     iteration = 0
 
@@ -1045,6 +1053,7 @@ def watch_loop(max_iterations=None) -> None:
                 # Compare ALL discovered files (including cold unpushed files)
                 # against consumed signatures so cold transcripts catch up too.
                 if hot_set_changed([p for _, p in files], sigs):
+                    tried = snapshot_sigs(hot)
                     cursors = _run_scoped_cycle(cursors, files, is_full_scan=True)
                     save_cursors(cursors)
                     did_cycle = True
@@ -1053,7 +1062,8 @@ def watch_loop(max_iterations=None) -> None:
                 # rescan even when no events moved. Its 300s stamp gate throttles
                 # the actual Anthropic call.
                 _fetch_and_push_usage()
-            elif hot_set_changed(hot, sigs):
+            elif hot_set_changed(hot, sigs, tried):
+                tried = snapshot_sigs(hot)
                 hot_files = [(file_proj.get(str(p), _project_dir_for(p)), p) for p in hot]
                 cursors = _run_scoped_cycle(cursors, hot_files, is_full_scan=False)
                 save_cursors(cursors)
