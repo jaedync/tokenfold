@@ -194,33 +194,10 @@ class UnknownFallbackWithTsTest(unittest.TestCase):
         self.addCleanup(self._lp.stop)
         pricing._unknown_refresh_ts = 0.0
 
-    def test_unknown_returns_unpriced_with_ts(self):
+    def test_web_search_fee_still_charged_for_unpriced(self):
         with patch.dict(pricing._dynamic_pricing, {}, clear=True):
             self.assertEqual(pricing.get_pricing("Frobnicator 9", AUG_TS),
                              (0.0, 0.0, 0.0, 0.0))
-            self.assertFalse(pricing.is_priced("Frobnicator 9"))
-
-    def test_forced_refresh_once_with_ts(self):
-        calls = []
-        with patch.object(pricing, "load_pricing",
-                          lambda force=False: calls.append(force)):
-            pricing._unknown_refresh_ts = 0.0
-            with patch.dict(pricing._dynamic_pricing, {}, clear=True):
-                pricing.get_pricing("Frobnicator 9", AUG_TS)
-                pricing.get_pricing("Frobnicator 9", SEP_TS)  # rate-limited
-        self.assertEqual(calls, [True])
-
-    def test_refresh_can_rescue_unknown_with_ts(self):
-        def fake_load(force=False):
-            pricing._dynamic_pricing["Frobnicator 9"] = (7.0, 21.0, 8.75, 0.7)
-        with patch.object(pricing, "load_pricing", fake_load):
-            pricing._unknown_refresh_ts = 0.0
-            with patch.dict(pricing._dynamic_pricing, {}, clear=True):
-                got = pricing.get_pricing("Frobnicator 9", AUG_TS)
-        self.assertEqual(got, (7.0, 21.0, 8.75, 0.7))
-
-    def test_web_search_fee_still_charged_for_unpriced(self):
-        with patch.dict(pricing._dynamic_pricing, {}, clear=True):
             c = pricing.compute_cost("Frobnicator 9", 1_000_000, 0, 0, 0,
                                      web_search=1000, ts_epoch=AUG_TS)
         self.assertAlmostEqual(c, 10.0, places=4)

@@ -2,54 +2,9 @@
 // page.route serves static files from the repo, so ?mock=1 reads the
 // committed fixtures. No server, network or production data.
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const {chromium} = require(process.env.TOKENFOLD_PLAYWRIGHT || 'playwright');
+const {CSP, chromium, createRunner, open, text} = require('./_next_harness.cjs');
 
-const ROOT = path.resolve(__dirname, '..', '..');
-const ORIGIN = 'http://tokenfold.test';
-const HTML = fs.readFileSync(process.env.TOKENFOLD_HTML_NEXT, 'utf8');
-// The page's real Content-Security-Policy, so a check fails on a violation
-// (Chromium logs each one as a console error).
-const CSP = process.env.TOKENFOLD_CSP_NEXT || '';
-const FIXTURES = path.join(ROOT, 'static', 'next', 'fixtures');
-const failures = [];
-async function check(name, action) {
-  try { await action(); console.log('ok - ' + name); }
-  catch (error) { failures.push(name + ': ' + error.message); console.log('FAIL - ' + name + '\n  ' + error.message); }
-}
-
-async function open(browser, {viewport, url, api404 = false, fixtureOverride = null, hasTouch = false, isMobile = false}) {
-  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago', hasTouch, isMobile});
-  const page = await context.newPage();
-  const errors = [];
-  const requests = [];
-  page.on('request', r => requests.push(new URL(r.url()).pathname));
-  page.on('pageerror', e => errors.push('pageerror: ' + e.message));
-  page.on('console', m => {
-    // A real-mode 404 is the browser's own network log line; anything else is a bug.
-    if (m.type() === 'error' && !(api404 && /status of 404/.test(m.text()))) errors.push(m.text());
-  });
-  await page.route('**/*', route => {
-    const u = new URL(route.request().url());
-    if (u.origin !== ORIGIN) return route.fulfill({status: 204, body: ''});
-    if (u.pathname === '/next') return route.fulfill({contentType: 'text/html', body: HTML, headers: CSP ? {'Content-Security-Policy': CSP} : {}});
-    // The shell serves static/next under /static/next-<version>/ (cache busting).
-    const pathname = u.pathname.replace(/^\/static\/next-[0-9a-f]+\//, '/static/next/');
-    const fixture = pathname.match(/^\/static\/next\/fixtures\/(.+)\.json$/);
-    if (fixture && fixtureOverride) {
-      const body = fixtureOverride(fixture[1], JSON.parse(fs.readFileSync(path.join(FIXTURES, fixture[1] + '.json'), 'utf8')));
-      if (body) return route.fulfill({json: body});
-    }
-    if (pathname.startsWith('/static/')) return route.fulfill({path: path.join(ROOT, pathname)});
-    if (u.pathname.startsWith('/api/') && api404) return route.fulfill({status: 404, json: {detail: 'Not Found'}});
-    return route.fulfill({status: 404, body: ''});
-  });
-  await page.goto(ORIGIN + url);
-  return {page, errors, context, requests};
-}
-
-const text = (page, sel) => page.locator(sel).first().innerText();
+const {check, finish} = createRunner();
 
 (async () => {
   const browser = await chromium.launch();
@@ -727,8 +682,5 @@ const text = (page, sel) => page.locator(sel).first().innerText();
   } finally {
     await browser.close();
   }
-  if (failures.length) {
-    console.error(`\n${failures.length} failure(s):\n` + failures.join('\n'));
-    process.exit(1);
-  }
+  finish();
 })().catch(error => { console.error(error); process.exit(1); });

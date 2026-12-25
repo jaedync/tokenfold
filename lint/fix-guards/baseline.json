@@ -1,0 +1,79 @@
+{
+ "about": "Site counts per fix-guard rule and file. `fixguard` fails when a count goes up or a rule changes. Lower counts with `fixguard --update`.",
+ "exclude": [
+  "static/chart.umd.min.js/",
+  "static/next/vendor/"
+ ],
+ "ruleSet": {
+  "py-contextlib-suppress-broad": "deafc4ff18283258",
+  "py-elapsed-time-bound": "5d9c54670e16f861",
+  "py-except-pass": "12c6fb905d6d142e",
+  "py-non-atomic-state-write": "0f6ab0076235910e",
+  "py-subprocess-timeout-kills-child-only": "76823fb293f9ccd2",
+  "py-test-fixed-sleep": "751ed56041073d8d",
+  "rs-test-fixed-sleep": "d3a79f927dae51d3",
+  "ts-elapsed-time-bound": "6d43b5faf3eb1a2e",
+  "ts-exec-timeout-kills-child-only": "bc376442ebbeabb4",
+  "ts-non-atomic-state-write": "92fca78e62d0da13",
+  "ts-promise-catch-noop": "e24f872de02fb4b8",
+  "ts-swallowed-catch": "96b13d315a667e95",
+  "ts-test-fixed-sleep": "8c2a1839258dff7a"
+ },
+ "rules": {
+  "py-contextlib-suppress-broad": {},
+  "py-elapsed-time-bound": {},
+  "py-except-pass": {
+   "app/agent_events.py": 1,
+   "app/api.py": 3,
+   "app/ingest.py": 2,
+   "app/main.py": 1,
+   "app/notify.py": 1,
+   "app/pricing.py": 3,
+   "app/tests/_support.py": 1,
+   "app/tests/test_backfill_client.py": 1,
+   "app/tests/test_stream.py": 1,
+   "app/version.py": 1,
+   "client/backfill-transcripts.py": 2,
+   "client/claude-stats-push.py": 10,
+   "client/test_cursor_atomic.py": 1,
+   "migrate/import_jsonl.py": 2
+  },
+  "py-non-atomic-state-write": {
+   "client/backfill-transcripts.py": 1,
+   "client/claude-stats-push.py": 2,
+   "scripts/make_next_fixtures.py": 1,
+   "scripts/make_next_fixtures_ledger.py": 1
+  },
+  "py-subprocess-timeout-kills-child-only": {
+   "app/version.py": 1,
+   "client/claude-stats-push.py": 1
+  },
+  "py-test-fixed-sleep": {
+   "app/tests/test_bg_cache.py": 2,
+   "app/tests/test_db_shutdown.py": 3,
+   "app/tests/test_read_cache.py": 1,
+   "app/tests/test_rollup_queue.py": 1,
+   "app/tests/test_summarize_race.py": 1,
+   "app/tests/test_w3_sqlite_perf.py": 1,
+   "app/tests/test_write_amplification.py": 3
+  },
+  "rs-test-fixed-sleep": {},
+  "ts-elapsed-time-bound": {},
+  "ts-exec-timeout-kills-child-only": {},
+  "ts-non-atomic-state-write": {},
+  "ts-promise-catch-noop": {
+   "static/next/js/api.js": 1
+  },
+  "ts-swallowed-catch": {
+   "static/dashboard-refresh.js": 1,
+   "static/next/js/api.js": 1,
+   "static/next/js/dom.js": 2,
+   "static/next/js/main.js": 1,
+   "static/next/js/panels/history-value.js": 1,
+   "static/next/js/pin.js": 1,
+   "static/next/js/reserve.js": 1,
+   "static/next/js/scroll.js": 1
+  },
+  "ts-test-fixed-sleep": {}
+ }
+}

@@ -18,8 +18,20 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "app" / "tests"
 
 
-class NextDomTest(TempDBTestCase):
-    def test_runway_regions_in_browser(self):
+def run_playwright_script(test_case, script, *, timeout=120, extra_env=None):
+    playwright = find_playwright()
+    if not playwright or not shutil.which("node"):
+        test_case.skipTest("Playwright unavailable; set TOKENFOLD_PLAYWRIGHT to a playwright module path")
+    env = dict(os.environ, TOKENFOLD_PLAYWRIGHT=playwright)
+    if extra_env:
+        env.update(extra_env)
+    result = subprocess.run(["node", str(SCRIPTS / script)], cwd=ROOT, env=env,
+                            capture_output=True, text=True, timeout=timeout)
+    test_case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class NextBrowserTestCase(TempDBTestCase):
+    def run_next_browser(self, script, *, timeout=240):
         playwright = find_playwright()
         if not playwright or not shutil.which("node"):
             self.skipTest("Playwright unavailable; set TOKENFOLD_PLAYWRIGHT to a playwright module path")
@@ -28,11 +40,20 @@ class NextDomTest(TempDBTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             page = Path(tmp, "next.html")
             page.write_text(response.text)
-            env = dict(os.environ, TOKENFOLD_PLAYWRIGHT=playwright, TOKENFOLD_HTML_NEXT=str(page),
-                       TOKENFOLD_CSP_NEXT=response.headers.get("content-security-policy", ""))
-            result = subprocess.run(["node", str(SCRIPTS / "next_dom.test.cjs")], cwd=ROOT, env=env,
-                                    capture_output=True, text=True, timeout=240)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            run_playwright_script(
+                self,
+                script,
+                timeout=timeout,
+                extra_env={
+                    "TOKENFOLD_HTML_NEXT": str(page),
+                    "TOKENFOLD_CSP_NEXT": response.headers.get("content-security-policy", ""),
+                },
+            )
+
+
+class NextDomTest(NextBrowserTestCase):
+    def test_runway_regions_in_browser(self):
+        self.run_next_browser("next_dom.test.cjs")
 
 
 if __name__ == "__main__":

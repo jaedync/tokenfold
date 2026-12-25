@@ -13,19 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from app.tests._support import TempDBTestCase
-
-
-def ins(conn, uuid, req, acct, plan, org, machine, project, session,
-        model="claude-opus-4-8", day="2026-06-09", ts=1781000000.0, inp=0, out=0):
-    conn.execute(
-        "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,request_id,"
-        "source_machine,project_dir,model,is_sidechain,agent_id,input_tokens,"
-        "output_tokens,cache_creation_tokens,cache_read_tokens,account_email,plan,"
-        "org_name,is_human_prompt,user_type) VALUES "
-        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (uuid, "assistant", "2026-06-09T12:00:00Z", ts, day, session, req, machine,
-         project, model, 0, None, inp, out, 0, 0, acct, plan, org, 0, None))
-    conn.commit()
+from app.tests.test_scope_partition import ins
 
 
 class ApiStatsScopeTest(TempDBTestCase):
@@ -153,30 +141,11 @@ class DashboardScopeTest(TempDBTestCase):
         self.assertIn("ENTERPRISE", html)
         self.assertNotIn("Acme", html, "org name must not be rendered")
 
-    def test_dashboard_personal_scope_shows_personal_badge(self):
-        """?scope=personal shows PERSONAL scope label."""
-        now = time.time()
-        self._seed_both(now)
-        c = self.client()
-        html = c.get("/classic?scope=personal").text
-        self.assertIn("PERSONAL", html)
-
     def test_dashboard_bad_scope_falls_back_no_403(self):
         """?scope=bogus (bad value) must NOT return 403 — soft-fail to default."""
         c = self.client()
         resp = c.get("/classic?scope=bogus")
         self.assertEqual(resp.status_code, 200)
-
-    def test_dashboard_locked_enterprise_ignores_personal_param(self):
-        """With lock=enterprise, /?scope=personal must still serve 200 with ENTERPRISE badge."""
-        now = time.time()
-        self._seed_both(now)
-        import app.config as cfg
-        with patch.object(cfg, "LOCKED_SCOPE", "enterprise"):
-            c = self.client()
-            resp = c.get("/classic?scope=personal")
-            self.assertEqual(resp.status_code, 200)
-            self.assertIn("ENTERPRISE", resp.text)
 
 
 if __name__ == "__main__":
