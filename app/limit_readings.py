@@ -10,7 +10,9 @@ re-migration, and the source rows remain the truth.
 """
 
 from bisect import bisect_left, bisect_right, insort
+from contextlib import contextmanager
 import re
+import threading
 import time
 from datetime import datetime
 from typing import Optional
@@ -270,6 +272,61 @@ def persistent_resets(rows):
     return kept
 
 
+_cache_tls = threading.local()
+
+
+@contextmanager
+def snapshot_cache(conn):
+    """Per-request cache for immutable snapshot reads of limit_readings.
+
+    Scoped strictly to ``conn`` so a single /api/rate-limits or /api/runway
+    snapshot loads each bucket's readings once instead of repeating identical
+    range scans across _bucket_window_start, corroborated_resets, and
+    bucket_trend.
+    """
+    prev = getattr(_cache_tls, "state", None)
+    _cache_tls.state = {
+        "conn": conn,
+        "rows": {},       # (bucket, until_epoch, source) -> (since_epoch, rows, epochs)
+        "buckets": {},    # (since_epoch, until_epoch, source) -> list[str]
+        "persistent": {}, # (bucket, since_epoch, until_epoch, source) -> list[dict]
+    }
+    try:
+        yield
+    finally:
+        _cache_tls.state = prev
+
+
+def cached_bucket_rows(conn, bucket, since_epoch, until_epoch, source):
+    """Load ascending limit_readings for one bucket in [since_epoch, until_epoch],
+    reusing a wider cached slice when called inside snapshot_cache(conn)."""
+    state = getattr(_cache_tls, "state", None)
+    if state is not None and state["conn"] is conn:
+        ck = (bucket, until_epoch, source)
+        entry = state["rows"].get(ck)
+        if entry is not None:
+            cached_since, cached_rows, cached_epochs = entry
+            if cached_since <= since_epoch:
+                if cached_since == since_epoch:
+                    return cached_rows
+                idx = bisect_left(cached_epochs, since_epoch)
+                return cached_rows[idx:]
+    cutoff = " AND fetched_epoch<=?" if until_epoch is not None else ""
+    cutoff_args = (until_epoch,) if until_epoch is not None else ()
+    predicate, source_args = history_source_filter(source)
+    rows = conn.execute(
+        "SELECT bucket, fetched_epoch, utilization, resets_at_epoch "
+        "FROM limit_readings WHERE bucket=? AND fetched_epoch>=?"
+        + cutoff + f" AND {predicate} ORDER BY fetched_epoch ASC",
+        (bucket, since_epoch) + cutoff_args + source_args).fetchall()
+    if state is not None and state["conn"] is conn:
+        ck = (bucket, until_epoch, source)
+        entry = state["rows"].get(ck)
+        if entry is None or since_epoch < entry[0]:
+            state["rows"][ck] = (since_epoch, rows, [r["fetched_epoch"] for r in rows])
+    return rows
+
+
 def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None,
                         source=None, own_rows=None):
     """persistent_resets for one bucket, PLUS account-level resets
@@ -302,24 +359,47 @@ def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None,
     cutoff = " AND fetched_epoch<=?" if until_epoch is not None else ""
     cutoff_args = (until_epoch,) if until_epoch is not None else ()
     predicate, source_args = history_source_filter(source)
+    state = getattr(_cache_tls, "state", None)
+    use_cache = state is not None and state["conn"] is conn
 
     def _rows(b):
-        return conn.execute(
-            "SELECT bucket, fetched_epoch, utilization, resets_at_epoch "
-            "FROM limit_readings WHERE bucket=? AND fetched_epoch>=?"
-            + cutoff + f" AND {predicate} ORDER BY fetched_epoch ASC",
-            (b, since_epoch) + cutoff_args + source_args).fetchall()
+        return cached_bucket_rows(conn, b, since_epoch, until_epoch, source)
+
+    def _persistent(b, b_rows=None):
+        if use_cache and b_rows is None:
+            pk = (b, since_epoch, until_epoch, source)
+            cached = state["persistent"].get(pk)
+            if cached is not None:
+                return cached
+            res = persistent_resets(_rows(b))
+            state["persistent"][pk] = res
+            return res
+        return persistent_resets(_rows(b) if b_rows is None else b_rows)
 
     if own_rows is None:
         own_rows = _rows(bucket)
-    events = persistent_resets(own_rows)
-    siblings = [r[0] for r in conn.execute(
-        "SELECT DISTINCT bucket FROM limit_readings "
-        "WHERE fetched_epoch>=? AND bucket<>?" + cutoff + f" AND {predicate}",
-        (since_epoch, bucket) + cutoff_args + source_args)]
+        events = list(_persistent(bucket))
+    else:
+        events = persistent_resets(own_rows)
+
+    if use_cache:
+        bk = (since_epoch, until_epoch, source)
+        all_bkts = state["buckets"].get(bk)
+        if all_bkts is None:
+            all_bkts = [r[0] for r in conn.execute(
+                "SELECT DISTINCT bucket FROM limit_readings "
+                "WHERE fetched_epoch>=?" + cutoff + f" AND {predicate}",
+                (since_epoch,) + cutoff_args + source_args)]
+            state["buckets"][bk] = all_bkts
+        siblings = [b for b in all_bkts if b != bucket]
+    else:
+        siblings = [r[0] for r in conn.execute(
+            "SELECT DISTINCT bucket FROM limit_readings "
+            "WHERE fetched_epoch>=? AND bucket<>?" + cutoff + f" AND {predicate}",
+            (since_epoch, bucket) + cutoff_args + source_args)]
     candidates = []
     for sib in siblings:
-        for e in persistent_resets(_rows(sib)):
+        for e in _persistent(sib):
             before = e["resets_at_epoch_before"]
             if before is not None and before > e["at_epoch"]:
                 candidates.append((e["at_epoch"], sib))

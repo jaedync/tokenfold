@@ -48,10 +48,10 @@ def _part(name, build):
         return None
 
 
-def build_runway(scope, conn):
+def build_runway(scope, conn, *, now=None, _raw_claude_costs=None):
     """The /api/runway body for one resolved scope."""
     payload = _part("rate-limits", lambda: _rate_limits_payload(
-        scope, conn, lean=True)) or {}
+        scope, conn, lean=True, now=now, _raw_claude_costs=_raw_claude_costs)) or {}
     wb = payload.get("weekly_budget") or {}
     now = wb.get("updated_at_epoch") or time.time()
     month = wb.get("monthly_budget")

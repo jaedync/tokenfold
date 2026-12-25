@@ -27,7 +27,7 @@ from .api import _resolve_scope
 from .auth import require_dashboard_auth
 from .binding_rate import binding_rate
 from .config import TZ_NAME
-from .cost_windows import compute_window_cost
+from .cost_windows import compute_window_cost_by_model_buckets
 from .db import read_conn
 from .pricing import display_model, display_model_for_row
 from .providers import model_family, provider_id
@@ -164,9 +164,20 @@ def _sort_key(row):
 
 
 def _fleet_burn(conn, scope, now) -> dict:
-    """Scope-wide $/h over the last 30 min and 1 h, every provider."""
-    m30 = _safe("burn m30", lambda: compute_window_cost(conn, now - 1800, now, scope) * 2, None)
-    h1 = _safe("burn h1", lambda: compute_window_cost(conn, now - 3600, now, scope), None)
+    """Scope-wide $/h over the last 30 min and 1 h, every provider.
+
+    One [now-3600, now) query split into 1800 s buckets covers both spans:
+    bucket 1 is [now-1800, now) (x2 for $/h) and bucket 0 + 1 is [now-3600, now).
+    """
+    buckets = _safe(
+        "burn",
+        lambda: compute_window_cost_by_model_buckets(conn, now - 3600, now, 1800, scope),
+        None,
+    )
+    if buckets is None:
+        return {"m30": None, "h1": None}
+    m30 = sum(buckets.get(1, {}).values()) * 2
+    h1 = sum(v for by_model in buckets.values() for v in by_model.values())
     return {"m30": m30, "h1": h1}
 
 

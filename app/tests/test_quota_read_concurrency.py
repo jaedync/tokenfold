@@ -17,7 +17,7 @@ class QuotaReadConcurrencyTest(TempDBTestCase):
             entered.set()
             if not release.wait(3):
                 raise AssertionError("cost worker release timed out")
-            return 0
+            return {}
 
         async def exercise():
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -32,7 +32,7 @@ class QuotaReadConcurrencyTest(TempDBTestCase):
                     response = await task
                 self.assertEqual(response.status_code, 200)
 
-        with patch("app.api.compute_window_cost", side_effect=cost):
+        with patch("app.api.compute_window_cost_by_model_buckets", side_effect=cost):
             asyncio.run(exercise())
 
     def test_snapshot_does_not_wait_for_shared_write_transaction(self):

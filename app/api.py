@@ -16,12 +16,10 @@ from starlette.concurrency import run_in_threadpool
 from .aggregator import build_dashboard_data, get_cache_version
 from .auth import require_dashboard_auth
 from .config import IDLE_THRESHOLD_S
-from .cost_windows import (ANTHROPIC_ONLY_SQL, compute_window_cost,
-                          compute_window_cost_by_model)
+from .cost_windows import (compute_window_cost, compute_window_cost_by_model,
+                           compute_window_cost_by_model_buckets)
 from .db import read_conn
-from .event_dedupe import canonical_assistant_predicate, counts_as_activity
-from .pricing import (REPORTED_COST_SUM_SQL, compute_cost, display_model,
-                      display_model_for_row, effective_geo, reported_cost)
+from .event_dedupe import counts_as_activity
 from .usage_buckets import normalize_usage_buckets
 from .quota_freshness import quota_window_valid
 # Imported by name (not module-qualified) so tests can patch
@@ -35,26 +33,32 @@ def _active_seconds(conn, pred, start, end):
     """Sum intra-session gaps below IDLE_THRESHOLD_S over [start, end) for the
     given scope predicate. Shared by the rolling-7d week_active_s and the
     limit-window active_s so both windows accumulate active time identically.
+
+    Pinned to idx_events_main_activity_ts(ts_epoch, session_id) with ORDER BY
+    ts_epoch so SQLite range-scans only [start, end) without skip-scanning all
+    historical sessions or allocating a TEMP B-TREE for ORDER BY session_id.
     """
     total = 0.0
-    prev_evt = None
+    last_ts: dict[str, float] = {}
     for e in conn.execute(
-        "SELECT session_id, ts_epoch, type, is_sidechain, "
-        "has_tool_use, has_tool_result, agent_id "
-        "FROM events "
+        "SELECT session_id, ts_epoch "
+        "FROM events INDEXED BY idx_events_main_activity_ts "
         "WHERE ts_epoch>=? AND ts_epoch<? "
         "AND type IN ('user','assistant') "
         "AND is_sidechain=0 AND agent_id IS NULL "
         f"AND {pred} "
         f"AND {counts_as_activity()} "
-        "ORDER BY session_id, ts_epoch",
+        "ORDER BY ts_epoch",
         (start, end),
     ):
-        if prev_evt and prev_evt["session_id"] == e["session_id"]:
-            gap = e["ts_epoch"] - prev_evt["ts_epoch"]
+        sid = e["session_id"]
+        ts = e["ts_epoch"]
+        prev = last_ts.get(sid)
+        if prev is not None:
+            gap = ts - prev
             if 0 < gap < IDLE_THRESHOLD_S:
                 total += gap
-        prev_evt = e
+        last_ts[sid] = ts
     return total
 
 
@@ -92,7 +96,8 @@ def stats(scope: Optional[str] = Query(default=None)):
     return JSONResponse(content=data)
 
 
-def _bucket_pace(key, pct, resets_at, now, conn=None, observed=None, source=None):
+def _bucket_pace(key, pct, resets_at, now, conn=None, observed=None, source=None,
+                 start_cache=None):
     """The shared pace block for one Claude bucket (None when not applicable).
 
     With a connection, pace runs from the latest granted reset (the same start
@@ -104,17 +109,23 @@ def _bucket_pace(key, pct, resets_at, now, conn=None, observed=None, source=None
     resets_epoch = _iso_to_epoch(resets_at)
     start = None
     if conn is not None and resets_epoch is not None:
-        try:
-            start = _bucket_window_start(conn, key, resets_epoch, window_s,
-                                         observed, source=source)
-        except Exception as e:
-            print(f"[rate-limits] pace window start for {key} failed: {e}",
-                  flush=True)
+        cache_key = (key, resets_epoch, window_s, observed, source)
+        if start_cache is not None and cache_key in start_cache:
+            start = start_cache[cache_key]
+        else:
+            try:
+                start = _bucket_window_start(conn, key, resets_epoch, window_s,
+                                             observed, source=source)
+                if start_cache is not None:
+                    start_cache[cache_key] = start
+            except Exception as e:
+                print(f"[rate-limits] pace window start for {key} failed: {e}",
+                      flush=True)
     return usage_pace(pct, resets_epoch, window_s, now, window_start_epoch=start)
 
 
 def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
-                    now=None, conn=None):
+                    now=None, conn=None, start_cache=None):
     """Shared quota-only shape for first paint and enriched responses.
 
     conn (optional) lets pace measure from a granted reset; see _bucket_pace.
@@ -145,7 +156,7 @@ def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
             "pace": _bucket_pace(b["key"], b["utilization"], resets_at, now,
                                  conn, observed_at_epoch
                                  if _valid_epoch(observed_at_epoch) else None,
-                                 source),
+                                 source, start_cache=start_cache),
         })
     pace_by_key = {b["key"]: b["pace"] for b in buckets}
 
@@ -227,7 +238,7 @@ def _build_rate_limits(scope, conn):
     return JSONResponse(content=_rate_limits_payload(scope, conn))
 
 
-def _rate_limits_payload(scope, conn, *, lean=False):
+def _rate_limits_payload(scope, conn, *, lean=False, now=None, _raw_claude_costs=None):
     """Return scope-filtered weekly spend over a rolling 7-day window.
 
     lean=True (the /api/runway input) skips the rolling-7d chart inputs
@@ -262,7 +273,7 @@ def _rate_limits_payload(scope, conn, *, lean=False):
     effective = _resolve_scope(scope)
     import sys
     pred = sys.modules["app.config"].scope_predicate(effective)
-    now = time.time()
+    now = time.time() if now is None else now
     week_start_epoch = now - 7 * 24 * 3600
     window_end = now
     weekly_budget = {"updated_at_epoch": now} if lean else {
@@ -271,83 +282,31 @@ def _rate_limits_payload(scope, conn, *, lean=False):
         **_rolling_week(conn, effective, pred, week_start_epoch, window_end),
         "updated_at_epoch": now,
     }
-    _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean)
+    _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
+                         _raw_claude_costs=_raw_claude_costs)
     return {"weekly_budget": weekly_budget}
 
 
 def _rolling_week(conn, effective, pred, week_start_epoch, window_end):
-    """week_cost, week_active_s and hourly_costs over the rolling 7 days."""
-    # Cost: delegate to compute_window_cost which deduplicates by request_id
-    # and correctly applies fast/geo pricing modifiers (speed, inference_geo).
-    # Claude-subscription spend only (anthropic_only): the Codex/OpenCode
-    # gauges live in their own providers block; counting their events here
-    # would inflate the Claude gauges' "spent · this window".
-    week_cost = compute_window_cost(conn, week_start_epoch, window_end,
-                                    scope=effective, anthropic_only=True)
+    """week_cost, week_active_s and hourly_costs over the rolling 7 days.
+
+    One bucketed cost query returns both the hourly breakdown and the weekly
+    total (Anthropic-only: Codex/OpenCode gauges live in providers).
+    """
+    buckets = compute_window_cost_by_model_buckets(
+        conn, week_start_epoch, window_end, 3600,
+        scope=effective, anthropic_only=True,
+    )
+    week_cost = 0.0
+    hourly_costs = []
+    for h_idx in sorted(buckets):
+        h_total = sum(buckets[h_idx].values())
+        week_cost += h_total
+        if h_total > 0:
+            hourly_costs.append({"h": h_idx, "c": round(h_total, 4)})
 
     # Active time: sum gaps within rolling window (shared with limit_window).
     week_active_s = _active_seconds(conn, pred, week_start_epoch, window_end)
-
-    # Hourly cost breakdown for pace chart — mirrors aggregator._build_hourly's
-    # cost query with speed + inference_geo so fast/geo events are correctly
-    # priced. Anthropic-only for the same reason as week_cost: the chart sits
-    # inside the Claude weekly gauge card.
-    hourly_costs = []
-    for r in conn.execute(
-        "SELECT CAST((first_ts - ?) / 3600 AS INTEGER) as h, "
-        "model, provider, source_client, speed, inference_geo, MIN(first_ts) as min_ts, "
-        "SUM(inp) as inp, SUM(outp) as outp, "
-        "SUM(cc) as cc, SUM(cr) as cr, SUM(c5m) as c5m, SUM(c1h) as c1h, "
-        "SUM(ws) as ws, SUM(reported_input) as reported_input, "
-        "SUM(reported_output) as reported_output, SUM(reported_cache_read) as reported_cache_read, "
-        "SUM(reported_cache_write) as reported_cache_write, "
-        f"{REPORTED_COST_SUM_SQL} as reported_total "
-        "FROM ("
-        "  SELECT MIN(ts_epoch) as first_ts, model, provider, source_client, request_id, "
-        "  MAX(input_tokens) as inp, MAX(output_tokens) as outp, "
-        "  MAX(cache_creation_tokens) as cc, MAX(cache_read_tokens) as cr, "
-        "  MAX(cache_ephemeral_5m) as c5m, MAX(cache_ephemeral_1h) as c1h, "
-        "  MAX(web_search_requests) as ws, "
-        "  MAX(reported_cost_input) as reported_input, MAX(reported_cost_output) as reported_output, "
-        "  MAX(reported_cost_cache_read) as reported_cache_read, MAX(reported_cost_cache_write) as reported_cache_write, "
-        "  MAX(reported_cost_total) as reported_total, "
-        "  MAX(speed) as speed, MAX(inference_geo) as inference_geo "
-        "  FROM events WHERE type='assistant' AND model IS NOT NULL "
-        "  AND model != '<synthetic>' AND request_id IS NOT NULL "
-        f"  AND {canonical_assistant_predicate()} "
-        f"  AND {pred} "
-        f"  AND{ANTHROPIC_ONLY_SQL}"
-        "  AND ts_epoch>=? AND ts_epoch<? "
-        "  GROUP BY model, provider, source_client, request_id"
-        ") GROUP BY h, model, provider, source_client, speed, inference_geo",
-        (week_start_epoch, week_start_epoch, window_end),
-    ):
-        dm = display_model_for_row(r["model"], r["provider"], r["source_client"])
-        # Era representative = the group's earliest event ts (data-derived, so
-        # the same historical events never re-price as the sliding week window
-        # moves; a group straddling the boundary prices at its start era —
-        # accepted hour-scale approximation).
-        c = reported_cost(r)
-        if c is None:
-            c = compute_cost(
-                dm, r["inp"] or 0, r["outp"] or 0,
-                r["cc"] or 0, r["cr"] or 0,
-                r["speed"],
-                effective_geo(r["inference_geo"],
-                              enterprise=(effective == "enterprise")),
-                cw_5m=r["c5m"] or 0, cw_1h=r["c1h"] or 0,
-                web_search=r["ws"] or 0,
-                ts_epoch=r["min_ts"])
-        if c > 0:
-            h_idx = r["h"]
-            found = False
-            for hc in hourly_costs:
-                if hc["h"] == h_idx:
-                    hc["c"] = round(hc["c"] + c, 4)
-                    found = True
-                    break
-            if not found:
-                hourly_costs.append({"h": h_idx, "c": round(c, 4)})
 
     return {
         "week_cost": round(week_cost, 2),
@@ -356,7 +315,8 @@ def _rolling_week(conn, effective, pred, week_start_epoch, window_end):
     }
 
 
-def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean):
+def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
+                         *, _raw_claude_costs=None):
     """Add monthly_budget, oauth and providers to weekly_budget in place
     (the dict is built and owned by _rate_limits_payload alone)."""
 
@@ -382,164 +342,139 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean):
         ).fetchone()
         if oauth_row:
             try:
+                from .limit_readings import snapshot_cache
                 stored = json.loads(oauth_row["value"])
                 usage = stored.get("data", {})
                 updated_at = stored.get("updated_at", "")
 
-                oauth_block, by_key = _oauth_snapshot(usage, updated_at, stored.get("source"),
-                                                     stored.get("observed_at_epoch"),
-                                                     conn=conn)
-                observed = oauth_block.get("updated_at_epoch")
-                history_source = stored.get("source")
-                seven_day = by_key.get("seven_day") or {}
-                five_hour = by_key.get("five_hour") or {}
-                buckets = oauth_block["buckets"]
+                with snapshot_cache(conn):
+                    start_cache: dict = {}
+                    oauth_block, by_key = _oauth_snapshot(
+                        usage, updated_at, stored.get("source"),
+                        stored.get("observed_at_epoch"),
+                        now=now, conn=conn, start_cache=start_cache,
+                    )
+                    observed = oauth_block.get("updated_at_epoch")
+                    history_source = stored.get("source")
+                    seven_day = by_key.get("seven_day") or {}
+                    five_hour = by_key.get("five_hour") or {}
+                    buckets = oauth_block["buckets"]
 
-                # Sub-window burn / ETA / pace / series per bucket (D2).
-                # Bucket-name-generic: every distinct bucket historized in the
-                # last 7d gets a trend entry, so a future scoped bucket appears
-                # with zero code change. Omitted entirely when nothing is
-                # historized yet (response shape unchanged). Lazy import breaks
-                # the api <- limit_trends <- limit_readings <- api cycle.
-                #
-                # Narrow try/except (Fix 6): this used to sit inside only the
-                # broad except below — a bug in trend math would silently
-                # delete EVERY gauge (weekly_pct, buckets, extra_usage, ...),
-                # not just the trend entries. Scope the blast radius to the
-                # 'trend' key alone.
-                try:
-                    from .limit_trends import bucket_trend, distinct_buckets
-                    present = (distinct_buckets(conn, observed, source=history_source)
-                               if observed is not None else [])
-                    if present:
-                        trends = {}
-                        for key in present:
-                            reset = _iso_to_epoch((by_key.get(key) or {}).get("resets_at"))
-                            duration = 5 * 3600 if key == "five_hour" else 7 * 86400
-                            if quota_window_valid(observed, now, reset, (reset or 0) - duration):
-                                trends[key] = bucket_trend(conn, key, observed,
-                                                           source=history_source)
-                                # Recent burn disagreeing with the window
-                                # average: the template's TIGHT warning.
-                                pace = next((b["pace"] for b in buckets
-                                             if b["key"] == key), None)
-                                trends[key]["tight_epoch"] = tight_epoch(
-                                    pace and pace["pace_state"],
-                                    trends[key]["eta_100_epoch"], reset)
-                        if trends:
-                            oauth_block["trend"] = trends
-                except Exception as e:
-                    print(f"[rate-limits] trend computation failed: {e}",
-                          flush=True)
+                    def _window_start(bkey, resets_epoch, window_s):
+                        ck = (bkey, resets_epoch, window_s, observed, history_source)
+                        if ck not in start_cache:
+                            start_cache[ck] = _bucket_window_start(
+                                conn, bkey, resets_epoch, window_s, observed,
+                                source=history_source,
+                            )
+                        return start_cache[ck]
 
-                # Consistent "budget left" inputs (D5): cost + active time over
-                # the ACTUAL weekly limit window ending at the observation,
-                # so the template no longer divides rolling-7d cost by
-                # limit-window pct. Omitted when seven_day.resets_at is
-                # unparseable/stale/expired. start_epoch is minute-floored (limit timestamps
-                # never leave the server at sub-minute precision).
-                #
-                # Narrow try/except (Fix 6): same reasoning as the trend block
-                # above — a bug here must only drop 'limit_window', never the
-                # whole oauth block.
-                try:
-                    weekly_resets_epoch = _iso_to_epoch(
-                        seven_day.get("resets_at"))
-                    if quota_window_valid(observed, now, weekly_resets_epoch,
-                                          (weekly_resets_epoch or 0) - 7 * 86400):
-                        # F1 window anchoring + granted-reset truncation now
-                        # lives in _bucket_window_start (shared with the
-                        # five_hour and scoped windows below).
-                        lw_start = _bucket_window_start(
-                            conn, "seven_day", weekly_resets_epoch, 7 * 86400, observed,
-                            source=history_source)
-                        oauth_block["limit_window"] = {
-                            "start_epoch": lw_start,
-                            "observed_at_epoch": observed,
-                            "end_epoch": observed,
-                            "cost": round(compute_window_cost(
-                                conn, lw_start, observed, scope=effective,
-                                anthropic_only=True), 2),
-                            **({} if lean else {"active_s": round(
-                                _active_seconds(conn, pred, lw_start, observed))}),
-                        }
-                except Exception as e:
-                    print(f"[rate-limits] limit_window computation failed: "
-                          f"{e}", flush=True)
+                    # Memoize per-model window cost by (start, end): seven_day,
+                    # five_hour (after a reset), and scoped:* buckets often share
+                    # the same window and otherwise repeat identical 7-day scans.
+                    window_cost_cache: dict[tuple[float, float], dict] = {}
 
-                # Same window-anchored spend for the 5-hour gauge — the
-                # dollar-budget projection needs cost over the CURRENT 5h
-                # window, not a rolling figure. Skipped when resets_at has
-                # already passed: the stored blob is stale (the poller lags
-                # the boundary during idle), so its pct describes a window
-                # that ENDED — pairing it with cost through `now` would mix
-                # two windows (the client nulls its expected marker for the
-                # same staleness, D6).
-                try:
-                    fh_resets_epoch = _iso_to_epoch(
-                        five_hour.get("resets_at"))
-                    if quota_window_valid(observed, now, fh_resets_epoch,
-                                          (fh_resets_epoch or 0) - 5 * 3600):
-                        fh_start = _bucket_window_start(
-                            conn, "five_hour", fh_resets_epoch, 5 * 3600, observed,
-                            source=history_source)
-                        oauth_block["five_hour_window"] = {
-                            "start_epoch": fh_start,
-                            "observed_at_epoch": observed,
-                            "end_epoch": observed,
-                            "cost": round(compute_window_cost(
-                                conn, fh_start, observed, scope=effective,
-                                anthropic_only=True), 2),
-                        }
-                except Exception as e:
-                    print(f"[rate-limits] five_hour_window computation "
-                          f"failed: {e}", flush=True)
+                    def _window_cost_by_model(start, end):
+                        ck = (start, end)
+                        if ck not in window_cost_cache:
+                            window_cost_cache[ck] = compute_window_cost_by_model(
+                                conn, start, end, scope=effective,
+                                anthropic_only=True,
+                            )
+                        return window_cost_cache[ck]
 
-                # Per-model dollar windows: each scoped:* bucket gains
-                # window_cost = spend on THAT model family over the bucket's
-                # current 7d window (weekly_scoped limits are always 7-day),
-                # granted-reset truncated like limit_window. Family match on
-                # display_model names via the slug's FIRST token: prod sends
-                # bare family words today ('Fable' → scoped:fable), but a
-                # versioned display_name ('Opus 4.8' → scoped:opus_4_8)
-                # would make the raw slug miss every space-separated display
-                # name (review MEDIUM) — the stem ('opus') matches the whole
-                # family, which is exactly what a scoped limit governs.
-                # anthropic_only for the same reason as limit_window: a
-                # scoped limit is a Claude-subscription window, so a Pi row
-                # that ran the same family through OpenRouter (display name
-                # 'OpenRouter / Fable 5.1' still matches 'fable') is billed
-                # elsewhere and must not count.
-                # Per-bucket try/except: one bad bucket must not strip the
-                # others' costs (or anything else in the oauth block).
-                for bkt in buckets:
-                    bkt_key = bkt.get("key") or ""
-                    if not bkt_key.startswith("scoped:"):
-                        continue
+                    # Sub-window burn / ETA / pace / series per bucket (D2).
                     try:
-                        sb_resets_epoch = _iso_to_epoch(by_key[bkt_key].get("resets_at"))
-                        if not quota_window_valid(observed, now, sb_resets_epoch,
-                                                  (sb_resets_epoch or 0) - 7 * 86400):
-                            continue  # unparseable or stale — no dollars
-                        sb_start = _bucket_window_start(
-                            conn, bkt_key, sb_resets_epoch, 7 * 86400, observed,
-                            source=history_source)
-                        family = bkt_key.split(":", 1)[1].split("_")[0].lower()
-                        if not family:
-                            continue
-                        sb_by_model = compute_window_cost_by_model(
-                            conn, sb_start, observed, scope=effective,
-                            anthropic_only=True)
-                        bkt["window_cost"] = round(sum(
-                            v for k, v in sb_by_model.items()
-                            if family in k.lower()), 2)
-                        bkt["window_start_epoch"] = sb_start
-                        bkt["window_end_epoch"] = observed
+                        from .limit_trends import bucket_trend, distinct_buckets
+                        present = (distinct_buckets(conn, observed, source=history_source)
+                                   if observed is not None else [])
+                        if present:
+                            trends = {}
+                            for key in present:
+                                reset = _iso_to_epoch((by_key.get(key) or {}).get("resets_at"))
+                                duration = 5 * 3600 if key == "five_hour" else 7 * 86400
+                                if quota_window_valid(observed, now, reset, (reset or 0) - duration):
+                                    trends[key] = bucket_trend(conn, key, observed,
+                                                               source=history_source)
+                                    pace = next((b["pace"] for b in buckets
+                                                 if b["key"] == key), None)
+                                    trends[key]["tight_epoch"] = tight_epoch(
+                                        pace and pace["pace_state"],
+                                        trends[key]["eta_100_epoch"], reset)
+                            if trends:
+                                oauth_block["trend"] = trends
                     except Exception as e:
-                        print(f"[rate-limits] scoped window cost failed "
-                              f"for {bkt_key}: {e}", flush=True)
+                        print(f"[rate-limits] trend computation failed: {e}",
+                              flush=True)
 
-                weekly_budget["oauth"] = oauth_block
+                    # Consistent "budget left" inputs (D5).
+                    try:
+                        weekly_resets_epoch = _iso_to_epoch(
+                            seven_day.get("resets_at"))
+                        if quota_window_valid(observed, now, weekly_resets_epoch,
+                                              (weekly_resets_epoch or 0) - 7 * 86400):
+                            lw_start = _window_start("seven_day", weekly_resets_epoch, 7 * 86400)
+                            lw_raw_cost = sum(_window_cost_by_model(lw_start, observed).values())
+                            if _raw_claude_costs is not None:
+                                _raw_claude_costs["seven_day"] = (lw_raw_cost, observed)
+                            oauth_block["limit_window"] = {
+                                "start_epoch": lw_start,
+                                "observed_at_epoch": observed,
+                                "end_epoch": observed,
+                                "cost": round(lw_raw_cost, 2),
+                                **({} if lean else {"active_s": round(
+                                    _active_seconds(conn, pred, lw_start, observed))}),
+                            }
+                    except Exception as e:
+                        print(f"[rate-limits] limit_window computation failed: "
+                              f"{e}", flush=True)
+
+                    # Same window-anchored spend for the 5-hour gauge.
+                    try:
+                        fh_resets_epoch = _iso_to_epoch(
+                            five_hour.get("resets_at"))
+                        if quota_window_valid(observed, now, fh_resets_epoch,
+                                              (fh_resets_epoch or 0) - 5 * 3600):
+                            fh_start = _window_start("five_hour", fh_resets_epoch, 5 * 3600)
+                            fh_raw_cost = sum(_window_cost_by_model(fh_start, observed).values())
+                            oauth_block["five_hour_window"] = {
+                                "start_epoch": fh_start,
+                                "observed_at_epoch": observed,
+                                "end_epoch": observed,
+                                "cost": round(fh_raw_cost, 2),
+                            }
+                    except Exception as e:
+                        print(f"[rate-limits] five_hour_window computation "
+                              f"failed: {e}", flush=True)
+
+                    # Per-model dollar windows for scoped:* buckets.
+                    for bkt in buckets:
+                        bkt_key = bkt.get("key") or ""
+                        if not bkt_key.startswith("scoped:"):
+                            continue
+                        try:
+                            sb_resets_epoch = _iso_to_epoch(by_key[bkt_key].get("resets_at"))
+                            if not quota_window_valid(observed, now, sb_resets_epoch,
+                                                      (sb_resets_epoch or 0) - 7 * 86400):
+                                continue
+                            sb_start = _window_start(bkt_key, sb_resets_epoch, 7 * 86400)
+                            family = bkt_key.split(":", 1)[1].split("_")[0].lower()
+                            if not family:
+                                continue
+                            sb_by_model = _window_cost_by_model(sb_start, observed)
+                            sb_raw_cost = sum(
+                                v for k, v in sb_by_model.items()
+                                if family in k.lower())
+                            if _raw_claude_costs is not None:
+                                _raw_claude_costs[bkt_key] = (sb_raw_cost, observed)
+                            bkt["window_cost"] = round(sb_raw_cost, 2)
+                            bkt["window_start_epoch"] = sb_start
+                            bkt["window_end_epoch"] = observed
+                        except Exception as e:
+                            print(f"[rate-limits] scoped window cost failed "
+                                  f"for {bkt_key}: {e}", flush=True)
+
+                    weekly_budget["oauth"] = oauth_block
             except (ValueError, KeyError, TypeError):
                 pass  # malformed row — no oauth key
 

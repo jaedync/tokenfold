@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 from .extra_usage import build_meter_payload
 from .month_hero import month_hero_block
 from .config import DEFAULT_SCOPE, RECENCY_DAYS, TZ_NAME, scope_predicate
-from .cost_windows import compute_window_cost
+from .cost_windows import compute_window_cost, compute_window_cost_pair
 from .db import checkpoint_wal, get_conn, read_conn, shutting_down
 from .event_dedupe import canonical_assistant_predicate, counts_as_activity
 from .pricing import (
@@ -1607,12 +1607,17 @@ def _build_dashboard_data_from_conn(scope, conn) -> dict:
     _now_utc = datetime.now(_timezone.utc)
     _month_start_utc = _now_utc.replace(day=1, hour=0, minute=0,
                                         second=0, microsecond=0)
-    month_cost = round(compute_window_cost(
-        conn, _month_start_utc.timestamp(), _now_utc.timestamp() + 1, scope), 2)
-    # The work hero is compared with the meter, which bills Anthropic only.
-    hero_cost = month_cost if scope != "enterprise" else round(compute_window_cost(
-        conn, _month_start_utc.timestamp(), _now_utc.timestamp() + 1, scope,
-        anthropic_only=True), 2)
+    if scope == "enterprise":
+        # One UTC-month scan returns both total and Anthropic-only spend
+        # (the work hero compares against the Anthropic billing meter).
+        raw_month, raw_hero = compute_window_cost_pair(
+            conn, _month_start_utc.timestamp(), _now_utc.timestamp() + 1, scope)
+        month_cost = round(raw_month, 2)
+        hero_cost = round(raw_hero, 2)
+    else:
+        month_cost = round(compute_window_cost(
+            conn, _month_start_utc.timestamp(), _now_utc.timestamp() + 1, scope), 2)
+        hero_cost = month_cost
     month_label = _now_utc.strftime("%B %Y") + " · UTC"
     # Read once and reuse for both "meter" and "month_hero": a second call
     # could straddle a fresh capture and leave the hero disagreeing with the

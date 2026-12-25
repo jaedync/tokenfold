@@ -20,7 +20,9 @@ window sizing the caller passes in — a future scoped bucket flows through with
 zero code change.
 """
 
-from .limit_readings import detect_resets, floor_reset_events
+from bisect import bisect_left
+
+from .limit_readings import cached_bucket_rows, detect_resets, floor_reset_events
 from .quota_history import history_source_filter
 
 # A segment must span at least this long, with at least this many distinct
@@ -31,6 +33,14 @@ MIN_SAMPLES = 2
 
 SERIES_MAX_POINTS = 200
 FIVE_HOUR_KEY = "five_hour"
+
+
+def _dedup_rows(rows):
+    """Dedup ascending rows by fetched_epoch, keeping the last row per epoch."""
+    by_epoch = {}
+    for r in rows:
+        by_epoch[r["fetched_epoch"]] = r
+    return [by_epoch[k] for k in sorted(by_epoch)]
 
 
 def _load_dedup_rows(conn, bucket, boundary, end, source):
@@ -53,12 +63,7 @@ def _load_dedup_rows(conn, bucket, boundary, end, source):
         "FROM limit_readings WHERE bucket=? AND fetched_epoch<? "
         f"AND {predicate} ORDER BY fetched_epoch DESC LIMIT 1",
         (bucket, boundary) + params).fetchone()
-    rows = ([straddler] if straddler is not None else []) + list(in_window)
-    # Dedup by fetched_epoch keeping the last (rows already ascending).
-    by_epoch = {}
-    for r in rows:
-        by_epoch[r["fetched_epoch"]] = r
-    return [by_epoch[k] for k in sorted(by_epoch)]
+    return _dedup_rows(([straddler] if straddler is not None else []) + list(in_window))
 
 
 def _interp(points, t):
@@ -79,43 +84,8 @@ def _interp(points, t):
     return points[-1][1]
 
 
-def compute_burn(conn, bucket, now, window_s, *, source=None):
-    """Average utilization burn (percentage-points per hour) over the trailing
-    ``window_s`` seconds for one bucket.
-
-    Returns {"pct_per_hr": float|None, "samples": int, "resets_in_window": int}.
-
-    Method:
-    - Load the window plus one straddling reading each side (de-duplicated).
-    - Detect resets over those rows; resets_in_window counts events inside the
-      window. Keep ONLY the trailing post-reset segment (readings at/after the
-      most recent reset), because utilization restarts at a reset and pre-reset
-      points would corrupt the slope.
-    - Build û(t) over the segment and take
-        (û(now) − û(boundary)) / (effective_s / 3600),
-      where boundary = now − window_s and
-        effective_s = now − max(boundary, segment[0].fetched_epoch)
-      is the OBSERVED span the segment actually covers. û(boundary)
-      interpolates between the straddler and the first in-window reading when
-      the boundary falls between them, else clamps to the segment's first
-      reading (e.g. when a reset trimmed the segment start to after the
-      boundary).
-      When a straddler exists and the boundary interpolates
-      (segment[0].fetched_epoch <= boundary), effective_s == window_s and
-      this is the plain (û(now) − û(boundary)) / (window_s / 3600) formula.
-      When a reset (or cold start) trims/clamps the segment so its first
-      point sits INSIDE the window (segment[0].fetched_epoch > boundary),
-      dividing by the full window_s would dilute the burn over the dead time
-      before the segment started; effective_s uses only the span actually
-      observed instead.
-    - pct_per_hr is None when the segment has < MIN_SAMPLES distinct
-      readings, spans < MIN_SPAN_S seconds, or effective_s <= 0 (defensive;
-      only reachable if ``now`` precedes the segment). samples is the
-      segment length.
-    """
+def _compute_burn_from_rows(rows, now, window_s):
     boundary = now - window_s
-    rows = _load_dedup_rows(conn, bucket, boundary, now, source)
-
     events = detect_resets(rows)
     # >=: a reset landing exactly ON the boundary is IN-window (Fix 8 —
     # a strict '>' silently dropped the edge case).
@@ -147,6 +117,17 @@ def compute_burn(conn, bucket, now, window_s, *, source=None):
     delta = _interp(points, now) - _interp(points, boundary)
     result["pct_per_hr"] = delta / (effective_s / 3600.0)
     return result
+
+
+def compute_burn(conn, bucket, now, window_s, *, source=None):
+    """Average utilization burn (percentage-points per hour) over the trailing
+    ``window_s`` seconds for one bucket.
+
+    Returns {"pct_per_hr": float|None, "samples": int, "resets_in_window": int}.
+    """
+    boundary = now - window_s
+    rows = _load_dedup_rows(conn, bucket, boundary, now, source)
+    return _compute_burn_from_rows(rows, now, window_s)
 
 
 def downsample(points, max_points=SERIES_MAX_POINTS):
@@ -204,9 +185,38 @@ def bucket_trend(conn, bucket, now, *, source=None):
     # The caller supplies the provider observation, not transport receipt time.
     # Later history must not leak into this observation's pace or chart.
     is_five = bucket == FIVE_HOUR_KEY
+    series_hours = 24 if is_five else 168
+    series_start = now - series_hours * 3600
 
-    b1 = compute_burn(conn, bucket, now, 3600, source=source)
-    b6 = compute_burn(conn, bucket, now, 21600, source=source)
+    # Load the full series window once (reusing snapshot_cache when active).
+    # Only query a pre-series straddler when window_rows lacks a point before
+    # the 6h boundary (now - 21600), cutting 6 queries/bucket down to 1-2.
+    window_rows = cached_bucket_rows(conn, bucket, series_start, now, source)
+    boundary_6h = now - 21600
+    boundary_1h = now - 3600
+    if not window_rows or window_rows[0]["fetched_epoch"] >= boundary_6h:
+        predicate, params = history_source_filter(source)
+        straddler = conn.execute(
+            "SELECT bucket, fetched_epoch, utilization, resets_at_epoch "
+            "FROM limit_readings WHERE bucket=? AND fetched_epoch<? "
+            f"AND {predicate} ORDER BY fetched_epoch DESC LIMIT 1",
+            (bucket, series_start) + params).fetchone()
+    else:
+        straddler = None
+
+    # Slice only the trailing 6h (+1 straddler) via O(log N) bisect so we
+    # never dedup/sort thousands of older series rows just to compute 1h/6h burn.
+    idx_6h = bisect_left(window_rows, boundary_6h, key=lambda r: r["fetched_epoch"])
+    if idx_6h > 0:
+        tail_6h = window_rows[idx_6h - 1:]
+    else:
+        tail_6h = ([straddler] if straddler is not None else []) + list(window_rows)
+    dedup_6h = _dedup_rows(tail_6h)
+    idx_1h = bisect_left(dedup_6h, boundary_1h, key=lambda r: r["fetched_epoch"])
+    dedup_1h = dedup_6h[max(0, idx_1h - 1):]
+
+    b1 = _compute_burn_from_rows(dedup_1h, now, 3600)
+    b6 = _compute_burn_from_rows(dedup_6h, now, 21600)
     burn_1h = (round(b1["pct_per_hr"], 2)
                if b1["pct_per_hr"] is not None else None)
     burn_6h = (round(b6["pct_per_hr"], 2)
@@ -216,7 +226,10 @@ def bucket_trend(conn, bucket, now, *, source=None):
     window_hours = 5.0 if is_five else 168.0
     even_drain = 100.0 / window_hours
 
-    current_pct = _latest_utilization(conn, bucket, now, source)
+    current_pct = (
+        window_rows[-1]["utilization"] if window_rows
+        else (straddler["utilization"] if straddler is not None else None)
+    )
     eta = None
     if relevant is not None and relevant > 0 and current_pct is not None:
         eta = ((now + (100.0 - current_pct) / relevant * 3600.0) // 60) * 60.0
@@ -230,13 +243,6 @@ def bucket_trend(conn, bucket, now, *, source=None):
         else:
             pace = "on"
 
-    series_hours = 24 if is_five else 168
-    predicate, params = history_source_filter(source)
-    window_rows = conn.execute(
-        "SELECT bucket, fetched_epoch, utilization, resets_at_epoch "
-        "FROM limit_readings WHERE bucket=? AND fetched_epoch>=? AND fetched_epoch<=? "
-        f"AND {predicate} ORDER BY fetched_epoch ASC",
-        (bucket, now - series_hours * 3600, now) + params).fetchall()
     series = downsample(
         [[(r["fetched_epoch"] // 60) * 60.0, r["utilization"]]
          for r in window_rows])

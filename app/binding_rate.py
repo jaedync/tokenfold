@@ -47,20 +47,23 @@ def build_binding_rate(scope: str, now: float | None = None) -> dict | None:
     if scope != "personal" or sys.modules["app.config"].LOCKED_SCOPE == "enterprise":
         return None
     with read_conn(snapshot=True) as conn:
-        runway = _runway_snapshot(scope, conn)
+        raw_costs: dict = {}
+        runway = _runway_snapshot(scope, conn, raw_costs, now)
         hero = runway.get("binding") or ""
         provider, _, key = hero.partition(":")
         if provider == "claude" and (key == "seven_day" or key.startswith("scoped:")):
-            return _claude_binding_rate(conn, scope, key, now)
+            return _claude_binding_rate(conn, scope, key, now, raw_costs=raw_costs)
         return _provider_binding_rate(runway, hero, now)
 
 
-def _runway_snapshot(scope: str, conn) -> dict:
+def _runway_snapshot(scope: str, conn, raw_costs: dict | None = None,
+                     now: float | None = None) -> dict:
     from .runway import build_runway  # runway imports the api module
-    return build_runway(scope, conn)
+    return build_runway(scope, conn, now=now, _raw_claude_costs=raw_costs)
 
 
-def _claude_binding_rate(conn, scope: str, hero_key: str, now: float) -> dict | None:
+def _claude_binding_rate(conn, scope: str, hero_key: str, now: float,
+                         *, raw_costs: dict | None = None) -> dict | None:
     stored = _oauth_row(conn)
     if stored is None:
         return None
@@ -68,6 +71,13 @@ def _claude_binding_rate(conn, scope: str, hero_key: str, now: float) -> dict | 
     if not isinstance(observed, (int, float)) or now - observed > MAX_OBSERVATION_AGE_S:
         return None
     source = stored.get("source")
+    cached = (raw_costs or {}).get(hero_key)
+    if cached is not None and cached[1] == observed:
+        cost = cached[0]
+        pct = _binding_bucket_pct(stored.get("data") or {}, observed, now, hero_key)
+        if pct is None or cost <= 0:
+            return None
+        return {"bucket": hero_key, "provider": "claude", "usd_per_point": cost / pct}
     best = _binding_bucket(conn, stored.get("data") or {}, observed,
                            source, now, hero_key)
     if best is None:
@@ -79,6 +89,21 @@ def _claude_binding_rate(conn, scope: str, hero_key: str, now: float) -> dict | 
     if cost <= 0:
         return None                     # no evidence: a 0 rate would divide
     return {"bucket": key, "provider": "claude", "usd_per_point": cost / pct}
+
+
+def _binding_bucket_pct(usage, observed, now, hero_key):
+    """Return utilization pct for hero_key when valid and non-expired, else None."""
+    if hero_key is None:
+        return None
+    for b in normalize_usage_buckets(usage):
+        if b["key"] != hero_key:
+            continue
+        pct = b["utilization"]
+        reset = _iso_to_epoch(b["resets_at"])
+        if reset is None or reset <= max(observed, now) or pct < MIN_USED_PCT:
+            return None
+        return pct
+    return None
 
 
 def _provider_binding_rate(runway: dict, hero: str, now: float) -> dict | None:

@@ -45,6 +45,26 @@ def compute_window_cost(
         conn, start_epoch, end_epoch, scope, anthropic_only=anthropic_only).values())
 
 
+def compute_window_cost_pair(
+    conn: sqlite3.Connection,
+    start_epoch: float,
+    end_epoch: float,
+    scope: str = DEFAULT_SCOPE,
+) -> tuple[float, float]:
+    """Return (all_providers_cost, anthropic_only_cost) over [start_epoch, end_epoch)
+    in a single SQL scan. Matches calling compute_window_cost(..., anthropic_only=False)
+    and compute_window_cost(..., anthropic_only=True) separately."""
+    total = 0.0
+    anth = 0.0
+    for _, _, cost, is_anth in _priced_groups_detailed(
+        conn, start_epoch, end_epoch, scope, False, None
+    ):
+        total += cost
+        if is_anth:
+            anth += cost
+    return total, anth
+
+
 def compute_window_cost_by_model(
     conn: sqlite3.Connection,
     start_epoch: float,
@@ -98,8 +118,25 @@ def compute_window_cost_by_model_buckets(
     return out
 
 
+def _is_anthropic_row(source_client: str | None, provider: str | None) -> bool:
+    """Matches ANTHROPIC_ONLY_SQL exactly in Python for single-pass splits."""
+    if source_client == "antigravity":
+        return False
+    if source_client != "pi-agent":
+        return True
+    return (provider or "").lower() == "anthropic"
+
+
 def _priced_groups(conn, start_epoch, end_epoch, scope, anthropic_only, bucket_s):
     """(bucket or None, display model, usd) per priced SQL group."""
+    for bucket, dm, req_cost, _ in _priced_groups_detailed(
+        conn, start_epoch, end_epoch, scope, anthropic_only, bucket_s
+    ):
+        yield bucket, dm, req_cost
+
+
+def _priced_groups_detailed(conn, start_epoch, end_epoch, scope, anthropic_only, bucket_s):
+    """(bucket or None, display model, usd, is_anthropic) per priced SQL group."""
     pred = scope_predicate(scope)
     if anthropic_only:
         pred += " AND" + ANTHROPIC_ONLY_SQL
@@ -173,4 +210,9 @@ def _priced_groups(conn, start_epoch, end_epoch, scope, anthropic_only, bucket_s
                 web_search=r["ws"] or 0,
                 ts_epoch=r["first_ts"] if bounds else None,
             )
-        yield (r["bucket"] if bucket_s else None), dm, req_cost
+        yield (
+            r["bucket"] if bucket_s else None,
+            dm,
+            req_cost,
+            _is_anthropic_row(r["source_client"], r["provider"]),
+        )
