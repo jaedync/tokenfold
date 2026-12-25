@@ -23,7 +23,7 @@ class VendoredUsageDiagnosticTest(unittest.TestCase):
                     patch.object(client, "_get_oauth_token", return_value="fake-oauth"), \
                     patch.object(client, "_get_claude_version", return_value="0.0.0"), \
                     patch.object(client, "err") as log, \
-                    patch.object(client.urllib.request, "urlopen", side_effect=urllib.error.HTTPError(
+                    patch.object(client, "_urlopen_no_redirect", side_effect=urllib.error.HTTPError(
                         "https://api.anthropic.com/api/oauth/usage", status, "denied", {}, None)):
                 client._fetch_and_push_usage()
                 message = log.call_args.args[0]

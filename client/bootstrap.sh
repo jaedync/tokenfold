@@ -21,10 +21,39 @@ set -euo pipefail
 # straight from GitHub) still has the placeholder; treat that as "no default"
 # rather than handing the installer a junk URL.
 TOKENFOLD_URL_DEFAULT="__TOKENFOLD_URL__"
-TARBALL_URL="${TOKENFOLD_BOOTSTRAP_TARBALL:-https://codeload.github.com/jaedync/tokenfold/tar.gz/refs/heads/main}"
+DEFAULT_TARBALL_URL="https://codeload.github.com/jaedync/tokenfold/tar.gz/refs/heads/main"
+TARBALL_URL="${TOKENFOLD_BOOTSTRAP_TARBALL:-$DEFAULT_TARBALL_URL}"
 
 say() { printf '[bootstrap] %s\n' "$*"; }
 die() { printf '[bootstrap] error: %s\n' "$*" >&2; exit 1; }
+
+# Optional exact 40-char lowercase hex commit SHA pin when using the default URL.
+if [ -n "${TOKENFOLD_BOOTSTRAP_SHA:-}" ]; then
+  case "$TOKENFOLD_BOOTSTRAP_SHA" in
+    *[!0-9a-f]*) die "TOKENFOLD_BOOTSTRAP_SHA must be a 40-char lowercase hex SHA" ;;
+  esac
+  [ "${#TOKENFOLD_BOOTSTRAP_SHA}" -eq 40 ] \
+    || die "TOKENFOLD_BOOTSTRAP_SHA must be a 40-char lowercase hex SHA"
+  if [ -z "${TOKENFOLD_BOOTSTRAP_TARBALL:-}" ]; then
+    TARBALL_URL="https://codeload.github.com/jaedync/tokenfold/tar.gz/$TOKENFOLD_BOOTSTRAP_SHA"
+  fi
+fi
+
+# Enforce HTTPS TLS 1.2+ for remote downloads; allow file:// only via the
+# explicit TOKENFOLD_BOOTSTRAP_TARBALL test seam.
+case "$TARBALL_URL" in
+  https://*)
+    CURL_PROTO_ARGS=(--proto '=https' --tlsv1.2 --proto-redir '=https')
+    ;;
+  file://*)
+    [ -n "${TOKENFOLD_BOOTSTRAP_TARBALL:-}" ] \
+      || die "refusing file:// tarball without explicit TOKENFOLD_BOOTSTRAP_TARBALL"
+    CURL_PROTO_ARGS=(--proto '=file')
+    ;;
+  *)
+    die "refusing non-HTTPS tarball URL: $TARBALL_URL"
+    ;;
+esac
 
 # ── Args ──────────────────────────────────────────────────────────────────────
 # Only --url and --token are recognized here (both take a value, so the parser
@@ -60,7 +89,7 @@ TMPD="$(mktemp -d)" || die "could not create a temp directory"
 trap 'rm -rf "$TMPD"' EXIT
 
 say "fetching tokenfold client ($TARBALL_URL)"
-curl -fsSL -m 120 -H "User-Agent: tokenfold-bootstrap" "$TARBALL_URL" -o "$TMPD/tokenfold.tar.gz" \
+curl -fsSL "${CURL_PROTO_ARGS[@]}" -m 120 -H "User-Agent: tokenfold-bootstrap" "$TARBALL_URL" -o "$TMPD/tokenfold.tar.gz" \
   || die "download failed: $TARBALL_URL"
 tar -xzf "$TMPD/tokenfold.tar.gz" -C "$TMPD" || die "could not extract the downloaded tarball"
 

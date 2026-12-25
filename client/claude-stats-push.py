@@ -16,7 +16,42 @@ import threading
 import time
 import urllib.request
 import urllib.error
+from urllib.parse import urlsplit
 from pathlib import Path
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so X-API-Key and Bearer tokens are never forwarded."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen_no_redirect(req: urllib.request.Request, timeout: float):
+    return urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout)
+
+
+def validate_server_url(url: str) -> str:
+    """Require HTTPS, or plaintext HTTP strictly on loopback, with no userinfo/query/fragment."""
+    cleaned = (url or "").strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if (
+        not cleaned
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or not (
+            parsed.scheme == "https"
+            or (parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS)
+        )
+    ):
+        raise ValueError(
+            "Invalid TOKENFOLD_URL: require https:// or loopback http:// without credentials, query, or fragment"
+        )
+    return cleaned
 
 # fcntl is POSIX-only. Windows is not a target, but the module must still
 # IMPORT there (e.g. for the desktop-metadata unit tests on any OS). Guard the
@@ -413,12 +448,17 @@ def push_desktop_sessions(sessions: list[dict]) -> int | None:
     (max last_activity_at_ms across pushed sessions), or None on failure."""
     if not sessions:
         return None
+    try:
+        base_url = validate_server_url(SERVER_URL)
+    except ValueError as e:
+        err(f"desktop metadata skipped: {e}")
+        return None
     payload = json.dumps({
         "machine": MACHINE_NAME,
         "sessions": sessions,
     }).encode()
     req = urllib.request.Request(
-        f"{SERVER_URL}/api/desktop-metadata",
+        f"{base_url}/api/desktop-metadata",
         data=payload,
         headers={
             "Content-Type": "application/json",
@@ -427,7 +467,7 @@ def push_desktop_sessions(sessions: list[dict]) -> int | None:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _urlopen_no_redirect(req, timeout=30) as resp:
             json.loads(resp.read())  # drain
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -445,6 +485,11 @@ def push_desktop_sessions(sessions: list[dict]) -> int | None:
 def push_batch(project_dir: str, session_file: str, cursor_line: int,
                events: list[dict], account: dict) -> dict | None:
     """POST a batch to the server. Returns response dict or None on failure."""
+    try:
+        base_url = validate_server_url(SERVER_URL)
+    except ValueError as e:
+        err(f"ingest skipped: {e}")
+        return None
     payload = json.dumps({
         "machine": MACHINE_NAME,
         "project_dir": project_dir,
@@ -455,7 +500,7 @@ def push_batch(project_dir: str, session_file: str, cursor_line: int,
     }).encode()
 
     req = urllib.request.Request(
-        f"{SERVER_URL}/api/ingest",
+        f"{base_url}/api/ingest",
         data=payload,
         headers={
             "Content-Type": "application/json",
@@ -464,7 +509,7 @@ def push_batch(project_dir: str, session_file: str, cursor_line: int,
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with _urlopen_no_redirect(req, timeout=30) as resp:
             return json.loads(resp.read())
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -649,7 +694,7 @@ def _fetch_and_push_usage():
                 "User-Agent": f"claude-code/{_get_claude_version()}",
             },
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _urlopen_no_redirect(req, timeout=15) as resp:
             usage = json.loads(resp.read())
     except urllib.error.HTTPError as e:
         if e.code in (401, 403):
@@ -663,15 +708,21 @@ def _fetch_and_push_usage():
         err(f"Usage fetch: {e}")
         return
 
+    try:
+        base_url = validate_server_url(SERVER_URL)
+    except ValueError as e:
+        err(f"Usage push skipped: {e}")
+        return
+
     payload = json.dumps({"machine": MACHINE_NAME, "usage": usage}).encode()
     req = urllib.request.Request(
-        f"{SERVER_URL}/api/usage",
+        f"{base_url}/api/usage",
         data=payload,
         headers={"Content-Type": "application/json", "X-API-Key": API_KEY},
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _urlopen_no_redirect(req, timeout=15) as resp:
             result = json.loads(resp.read())
             log(f"Usage pushed: {result}")
             _usage_backoff_clear()
@@ -1090,6 +1141,11 @@ def watch_loop(max_iterations=None) -> None:
 def main():
     if not SERVER_URL:
         print("TOKENFOLD_URL not set (e.g. https://your-server.example.com)", file=sys.stderr)
+        sys.exit(1)
+    try:
+        validate_server_url(SERVER_URL)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
         sys.exit(1)
     if not API_KEY:
         print("TOKENFOLD_API_KEY not set", file=sys.stderr)

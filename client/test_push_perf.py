@@ -49,7 +49,7 @@ class _PushBase(unittest.TestCase):
         }
         MOD.CLAUDE_DIR = self.claude
         MOD.CURSOR_FILE = self.cursor
-        MOD.SERVER_URL = "http://x"
+        MOD.SERVER_URL = "https://x"
         MOD.API_KEY = "x"
         MOD.read_account = lambda *_a, **_k: {}
         MOD.desktop_dir = lambda: None

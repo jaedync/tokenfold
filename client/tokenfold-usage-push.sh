@@ -37,6 +37,35 @@ done
 
 export TOKENFOLD_URL
 TOKENFOLD_URL="$(cat "$URL_FILE")"
+TOKENFOLD_URL="${TOKENFOLD_URL%/}"
+# Require HTTPS or loopback HTTP before passing credentials to the pusher.
+case "$TOKENFOLD_URL" in
+  *[[:space:]]*|*"?"*|*"#"*)
+    printf '[tokenfold-usage-push] refusing invalid TOKENFOLD_URL\n' >>"$LOG_FILE" 2>/dev/null || true
+    exit 0
+    ;;
+esac
+case "$TOKENFOLD_URL" in
+  https://*)
+    _tf_rest="${TOKENFOLD_URL#https://}"
+    ;;
+  http://localhost|http://localhost:*|http://localhost/*|\
+  http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|\
+  http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*)
+    _tf_rest="${TOKENFOLD_URL#http://}"
+    ;;
+  *)
+    printf '[tokenfold-usage-push] refusing non-HTTPS non-loopback TOKENFOLD_URL\n' >>"$LOG_FILE" 2>/dev/null || true
+    exit 0
+    ;;
+esac
+_tf_auth="${_tf_rest%%/*}"
+case "$_tf_auth" in
+  ""|*@*)
+    printf '[tokenfold-usage-push] refusing TOKENFOLD_URL with empty host or embedded credentials\n' >>"$LOG_FILE" 2>/dev/null || true
+    exit 0
+    ;;
+esac
 export TOKENFOLD_API_KEY
 TOKENFOLD_API_KEY="$(cat "$TOKEN_FILE")"
 
@@ -73,7 +102,7 @@ fi
 # TOKENFOLD_NO_UPDATE=1 disables. Riding the debounced push keeps the GitHub
 # check rate at most one per push cycle during active use.
 UPDATER="$HOOK_DIR/tokenfold-update.sh"
-if [ -z "$TOKENFOLD_NO_UPDATE" ] && [ -f "$UPDATER" ]; then
+if [ -z "$TOKENFOLD_NO_UPDATE" ] && [ -f "$UPDATER" ] && [ ! -L "$UPDATER" ]; then
   if command -v setsid >/dev/null 2>&1; then
     setsid sh "$UPDATER" >/dev/null 2>&1 < /dev/null &
   else

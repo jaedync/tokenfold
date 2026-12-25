@@ -106,24 +106,55 @@ trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
 
 # Latest client/ commit sha. Any network/HTTP/parse failure = silent skip.
-sha=$(curl -fsS -m 10 -H "User-Agent: tokenfold-update" "$API" 2>/dev/null \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["sha"])' 2>/dev/null)
-# Strict lowercase-hex guard: the sha is interpolated into a URL, so anything
-# else (API error body, tampered response) must never leave this line.
-case "$sha" in
-  "") exit 0 ;;
-  *[!0-9a-f]*) exit 0 ;;
+# Enforce HTTPS TLS 1.2+ for remote calls; allow file:// only via explicit test seams.
+case "$API" in
+  https://*)
+    sha=$(curl -fsS --proto '=https' --tlsv1.2 --proto-redir '=https' -m 10 -H "User-Agent: tokenfold-update" "$API" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["sha"])' 2>/dev/null)
+    ;;
+  file://*)
+    [ -n "${TOKENFOLD_UPDATE_API:-}" ] || exit 0
+    sha=$(curl -fsS --proto '=file' -m 10 "$API" 2>/dev/null \
+      | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["sha"])' 2>/dev/null)
+    ;;
+  *)
+    log "refusing non-HTTPS update API URL"
+    exit 0
+    ;;
 esac
+# Strict 40-char lowercase-hex guard: the sha is interpolated into a URL, so
+# anything else (short/long hex, API error body, tampered response) is rejected.
+case "$sha" in
+  ""|*[!0-9a-f]*) exit 0 ;;
+esac
+[ "${#sha}" -eq 40 ] || exit 0
 [ "$sha" = "$(cat "$STAMP" 2>/dev/null)" ] && exit 0
 
 log "new client sha $sha (local: $(cat "$STAMP" 2>/dev/null || echo none))"
 
 TMPD=$(mktemp -d) || exit 0
-if ! curl -fsSL -m 120 -H "User-Agent: tokenfold-update" "$TARBALL_BASE/$sha" 2>/dev/null \
-    | tar -xzf - -C "$TMPD" 2>/dev/null; then
-  log "download/extract failed — will retry next push"
-  exit 0
-fi
+case "$TARBALL_BASE" in
+  https://*)
+    if ! curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' -m 120 \
+        -H "User-Agent: tokenfold-update" "$TARBALL_BASE/$sha" 2>/dev/null \
+        | tar -xzf - -C "$TMPD" 2>/dev/null; then
+      log "download/extract failed — will retry next push"
+      exit 0
+    fi
+    ;;
+  file://*)
+    [ -n "${TOKENFOLD_UPDATE_TARBALL_BASE:-}" ] || exit 0
+    if ! curl -fsSL --proto '=file' -m 120 "$TARBALL_BASE/$sha" 2>/dev/null \
+        | tar -xzf - -C "$TMPD" 2>/dev/null; then
+      log "download/extract failed — will retry next push"
+      exit 0
+    fi
+    ;;
+  *)
+    log "refusing non-HTTPS update tarball URL"
+    exit 0
+    ;;
+esac
 
 installer=$(find "$TMPD" -name install-tokenfold-hook.sh -path '*/client/*' 2>/dev/null | head -1)
 if [ -z "$installer" ]; then

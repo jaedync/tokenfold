@@ -40,6 +40,37 @@ import time
 import urllib.request
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import urlsplit
+
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so X-API-Key is never forwarded across redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def validate_server_url(url: str) -> str:
+    """Require HTTPS, or plaintext HTTP strictly on loopback, with no userinfo/query/fragment."""
+    cleaned = (url or "").strip().rstrip("/")
+    parsed = urlsplit(cleaned)
+    if (
+        not cleaned
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.query
+        or parsed.fragment
+        or not (
+            parsed.scheme == "https"
+            or (parsed.scheme == "http" and parsed.hostname in _LOOPBACK_HOSTS)
+        )
+    ):
+        raise ValueError(
+            "Invalid TOKENFOLD_URL: require https:// or loopback http:// without credentials, query, or fragment"
+        )
+    return cleaned
 
 BATCH = 20_000  # server-side cap per request
 CACHE_PATH = Path.home() / ".tokenfold-backfill-cache.json"
@@ -156,7 +187,11 @@ def read_config():
     if not url or not key:
         sys.exit("config missing: need TOKENFOLD_URL + TOKENFOLD_API_KEY "
                  "(or ~/.config/notify-relay-url + tokenfold-api-key)")
-    return url.rstrip("/"), key
+    try:
+        url = validate_server_url(url)
+    except ValueError as e:
+        sys.exit(str(e))
+    return url, key
 
 
 def _first_thinking_signature(rec):
@@ -321,12 +356,13 @@ def harvest(full=False, serial=False):
 
 
 def post(url, key, payload):
+    base_url = validate_server_url(url)
     req = urllib.request.Request(
-        url + "/api/backfill",
+        base_url + "/api/backfill",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json", "X-API-Key": key},
         method="POST")
-    with urllib.request.urlopen(req, timeout=300) as resp:
+    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=300) as resp:
         return json.loads(resp.read())
 
 

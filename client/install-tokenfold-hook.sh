@@ -152,6 +152,33 @@ fi
 [ -n "$URL" ] || die "no server URL. Pass --url <SERVER_URL>, set \$TOKENFOLD_URL, or have $CONFIG_DIR/notify-relay-url from a prior install"
 URL="${URL%/}"  # strip trailing slash
 
+validate_server_url() {
+  local u="$1"
+  case "$u" in
+    *[[:space:]]*|*"?"*|*"#"*) return 1 ;;
+  esac
+  local rest=""
+  case "$u" in
+    https://*)
+      rest="${u#https://}"
+      ;;
+    http://localhost|http://localhost:*|http://localhost/*|\
+    http://127.0.0.1|http://127.0.0.1:*|http://127.0.0.1/*|\
+    http://\[::1\]|http://\[::1\]:*|http://\[::1\]/*)
+      rest="${u#http://}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+  local authority="${rest%%/*}"
+  case "$authority" in
+    ""|*@*) return 1 ;;
+  esac
+  return 0
+}
+validate_server_url "$URL" || die "refusing insecure or invalid server URL (require https:// or loopback http://): $URL"
+
 # ── Resolve token (never logged) ──────────────────────────────────────────────
 if [ -z "$TOKEN" ]; then TOKEN="${TOKENFOLD_API_KEY:-}"; fi
 if [ -z "$TOKEN" ] && [ -f "$CONFIG_DIR/tokenfold-api-key" ]; then
@@ -240,12 +267,16 @@ EOF
   chmod +x "$HOOKS_DIR/hook.sh"
   ok "hook scripts installed in $HOOKS_DIR"
 
-  # 2. Config: URL (world-readable) + token (0600). Only writes the token we resolved.
+  # 2. Config: URL (world-readable) + token (0600, atomic). Only writes the token we resolved.
   mkdir -p "$CONFIG_DIR"
   printf '%s' "$URL" > "$CONFIG_DIR/notify-relay-url"
-  umask 077
-  printf '%s' "$TOKEN" > "$CONFIG_DIR/tokenfold-api-key"
-  chmod 600 "$CONFIG_DIR/tokenfold-api-key"
+  (
+    umask 077
+    tmp_key="$(mktemp "$CONFIG_DIR/.tokenfold-api-key.XXXXXX")"
+    printf '%s' "$TOKEN" > "$tmp_key"
+    chmod 600 "$tmp_key"
+    mv -f "$tmp_key" "$CONFIG_DIR/tokenfold-api-key"
+  )
   ok "config written ($CONFIG_DIR/notify-relay-url, tokenfold-api-key [0600])"
 
   # 3. Register the hook as its own group object in Stop + SessionEnd (idempotent).
@@ -346,7 +377,12 @@ echo "verifying ingest auth (empty sentinel batch — inserts no events)…"
 [ -n "$TOKEN" ] || die "no token available to verify; pass --token"
 
 probe='{"machine":"__install_verify__","project_dir":"__verify__","session_file":"__verify__","cursor":{"last_line_num":0},"events":[]}'
-code="$(curl -sS -o /dev/null -w '%{http_code}' \
+if [[ "$URL" == https://* ]]; then
+  CURL_PROTO_ARGS=(--proto '=https' --tlsv1.2)
+else
+  CURL_PROTO_ARGS=(--proto '=http')
+fi
+code="$(curl -sS "${CURL_PROTO_ARGS[@]}" -o /dev/null -w '%{http_code}' \
   -X POST "$URL/api/ingest" \
   -H 'Content-Type: application/json' \
   -H "X-API-Key: $TOKEN" \
@@ -366,18 +402,24 @@ if [ "$VERIFY_ONLY" -eq 0 ] && [ "$DO_PUSH" -eq 1 ]; then
   TOKENFOLD_URL="$URL"; export TOKENFOLD_URL
   TOKENFOLD_API_KEY="$TOKEN"; export TOKENFOLD_API_KEY
   TOKENFOLD_VERBOSE=1; export TOKENFOLD_VERBOSE  # so the pusher reports its accepted/dupe tally
+  mkdir -p "$HOOKS_DIR"
+  verify_log="$(umask 077 && mktemp "$HOOKS_DIR/push-verify.log.XXXXXX")"
   # Run the pusher in the foreground here (not the detaching wrapper) so we can read its result.
-  if python3 "$HOOKS_DIR/tokenfold-push.py" >/tmp/tokenfold-push-verify.log 2>&1; then
-    sent="$(grep -Eo 'Done: [0-9]+ accepted, [0-9]+ duplicates' /tmp/tokenfold-push-verify.log | tail -1 || true)"
+  if python3 "$HOOKS_DIR/tokenfold-push.py" >"$verify_log" 2>&1; then
+    sent="$(grep -Eo 'Done: [0-9]+ accepted, [0-9]+ duplicates' "$verify_log" | tail -1 || true)"
     [ -n "$sent" ] || sent="no new events since last push"
     ok "push completed — $sent"
+    if grep -qiE 'auth rejected|401|403' "$verify_log" 2>/dev/null; then
+      warn "the push log mentions an auth failure — review $verify_log"
+    else
+      rm -f "$verify_log"
+    fi
   else
-    warn "push script exited non-zero — see /tmp/tokenfold-push-verify.log"
-    tail -5 /tmp/tokenfold-push-verify.log >&2 || true
-  fi
-  # Surface any auth failure the pusher logged.
-  if grep -qiE 'auth rejected|401|403' /tmp/tokenfold-push-verify.log 2>/dev/null; then
-    warn "the push log mentions an auth failure — review /tmp/tokenfold-push-verify.log"
+    warn "push script exited non-zero — see $verify_log"
+    tail -5 "$verify_log" >&2 || true
+    if grep -qiE 'auth rejected|401|403' "$verify_log" 2>/dev/null; then
+      warn "the push log mentions an auth failure — review $verify_log"
+    fi
   fi
 fi
 

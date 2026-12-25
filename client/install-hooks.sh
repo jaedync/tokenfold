@@ -28,11 +28,16 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOOKS_DIR="$HOME/.claude/hooks"
 SETTINGS="$HOME/.claude/settings.json"
 
-# 1. Save relay config
+# 1. Save relay config (token created atomically under umask 077)
 mkdir -p "$HOME/.config"
-echo "$RELAY_URL" > "$HOME/.config/notify-relay-url"
-echo "$RELAY_TOKEN" > "$HOME/.config/notify-relay-token"
-chmod 600 "$HOME/.config/notify-relay-token"
+printf '%s\n' "$RELAY_URL" > "$HOME/.config/notify-relay-url"
+(
+  umask 077
+  tmp_tok="$(mktemp "$HOME/.config/.notify-relay-token.XXXXXX")"
+  printf '%s\n' "$RELAY_TOKEN" > "$tmp_tok"
+  chmod 600 "$tmp_tok"
+  mv -f "$tmp_tok" "$HOME/.config/notify-relay-token"
+)
 echo "[ok] Saved relay config to ~/.config/"
 
 # 2. Copy hook scripts
