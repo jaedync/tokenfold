@@ -176,7 +176,9 @@ def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
     bucket_by_key = {}
     for b in normalized:
         resets_at = _scrub_to_minute_or_none(b["resets_at"])
-        resets_epoch = _iso_to_epoch(b["resets_at"])
+        # Evaluate window validity on the same minute-scrubbed resets_at that
+        # _bucket_pace and /api/runway observe so read surfaces never disagree.
+        resets_epoch = _iso_to_epoch(resets_at)
         duration = FIVE_HOUR_S if b["key"] == "five_hour" else WEEK_S
         state = quota_window_state(observed, now, resets_epoch, duration)
         valid = state == "valid"

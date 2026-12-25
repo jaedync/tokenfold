@@ -36,10 +36,10 @@ def pace_subset(pace):
 
 
 def _freshness(observed, resets_at, now):
-    """(stale, age_s). Stale: no observation, older than the quota freshness
-    limit, or a window that has already reset."""
+    """(stale, age_s). Stale: no observation, future observation, older than
+    the quota freshness limit, or a window that has already reset."""
     age = now - observed if _num(observed) else None
-    stale = (age is None or age > QUOTA_STALE_AFTER_S
+    stale = (age is None or age < 0 or age > QUOTA_STALE_AFTER_S
              or not _num(resets_at) or resets_at <= now)
     return stale, (max(0, round(age)) if age is not None else None)
 
@@ -92,7 +92,7 @@ def claude_windows(oauth, now):
         start, spent = _claude_dollars(oauth, b)
         rate = usd_per_point(spent, b.get("pct"))
         trend = trends.get(key)
-        out.append(_window(
+        w = _window(
             id_=f"claude:{key}", provider="claude", key=key,
             label=f"Claude · {name}", kind=kind_for(window_s),
             window_s=window_s, pct=b.get("pct"),
@@ -100,7 +100,10 @@ def claude_windows(oauth, now):
             window_start=_floor_minute(start), observed=observed, now=now,
             pace=pace_subset(b.get("pace")),
             tight=(trend or {}).get("tight_epoch"), burn=_burn(trend),
-            usd_spent=spent, per_point=rate, left=usd_left(rate, b.get("pct"))))
+            usd_spent=spent, per_point=rate, left=usd_left(rate, b.get("pct")))
+        if b.get("window_valid") is False:
+            w["stale"] = True
+        out.append(w)
     return out
 
 

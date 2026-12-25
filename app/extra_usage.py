@@ -45,6 +45,9 @@ METER_HEARTBEAT_S = 1800
 # grace window that has not dropped below a recent positive prior-month reading
 # is treated as prior-cycle carry-over until the drop arrives.
 ROLLOVER_GRACE_S = 6 * 3600
+# Bounded clock-skew ceiling for accepting a slightly future-stamped meter
+# reading without leaking future-month rows into historical `now` queries.
+METER_CLOCK_SKEW_S = 900
 # A meter limit older than this no longer overrides the stored budget, so
 # the budget becomes editable again once no enterprise machine reports.
 REMEMBERED_LIMIT_MAX_AGE_S = 92 * 86400
@@ -96,9 +99,15 @@ def record_meter_reading(conn: sqlite3.Connection, machine: str,
         if prev is not None and prev["used_cents"] == used \
                 and prev["limit_cents"] == limit:
             prev_epoch = prev["fetched_epoch"]
-            crossed_month = _utc_month_start(fetched_epoch) > _utc_month_start(prev_epoch)
+            # Crossing a UTC month boundary with a zero balance proves the new
+            # cycle started at $0; a positive unchanged balance across midnight
+            # is likely pre-rollover carry-over and waits for drop or heartbeat.
+            crossed_zero_month = (
+                used == 0.0
+                and _utc_month_start(fetched_epoch) > _utc_month_start(prev_epoch)
+            )
             heartbeat_due = (fetched_epoch - prev_epoch) >= METER_HEARTBEAT_S
-            if not crossed_month and not heartbeat_due:
+            if not crossed_zero_month and not heartbeat_due:
                 return False
 
         conn.execute(
@@ -161,6 +170,22 @@ def _utc_month_start(epoch: float) -> float:
     d = datetime.fromtimestamp(epoch, tz=timezone.utc)
     return d.replace(day=1, hour=0, minute=0, second=0,
                      microsecond=0).timestamp()
+
+
+def _next_utc_month_start(epoch: float) -> float:
+    d = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    ny, nm = (d.year + 1, 1) if d.month == 12 else (d.year, d.month + 1)
+    return datetime(ny, nm, 1, tzinfo=timezone.utc).timestamp()
+
+
+def _latest_meter_at(conn: sqlite3.Connection, upper: float) -> Optional[dict]:
+    row = conn.execute(
+        "SELECT fetched_epoch, machine, used_cents, limit_cents, utilization "
+        "FROM extra_usage_readings WHERE fetched_epoch <= ? "
+        "ORDER BY fetched_epoch DESC LIMIT 1",
+        (upper,),
+    ).fetchone()
+    return _row_to_meter(row) if row is not None else None
 
 
 def meter_anchor(conn: sqlite3.Connection, meter: Optional[dict],
@@ -262,20 +287,19 @@ def resolve_enterprise_month_state(conn: sqlite3.Connection,
     """Resolve current-month meter authority, anchoring, and remembered limit once."""
     now = time.time() if now is None else now
     month_start = _utc_month_start(now)
+    next_month_start = _next_utc_month_start(now)
+    # Allow a bounded clock-skew ceiling inside the same UTC month so slightly
+    # ahead-of-server readings still go through rollover carry-over checks and
+    # future-month rows never leak into historical `now` queries.
+    upper = min(now + METER_CLOCK_SKEW_S, next_month_start - 1e-6)
     remembered = remembered_limit_usd(conn, now)
-    latest = latest_meter(conn)
+    latest = _latest_meter_at(conn, upper)
     if latest is None:
         return EnterpriseMonthState(
             source="estimate", meter=None, fresh=False,
             anchored=None, remembered_limit_usd=remembered,
         )
-    # Clock-skewed future readings stay fresh as-is (never anchored).
-    if latest["fetched_epoch"] > now:
-        return EnterpriseMonthState(
-            source="meter", meter=latest, fresh=True,
-            anchored=None, remembered_limit_usd=remembered,
-        )
-    cycle = _cycle_rows(conn, month_start, now)
+    cycle = _cycle_rows(conn, month_start, upper)
     if not cycle:
         return EnterpriseMonthState(
             source="estimate", meter=latest, fresh=False,

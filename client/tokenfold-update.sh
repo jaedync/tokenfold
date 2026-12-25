@@ -20,11 +20,31 @@
 HOOKS_DIR="$HOME/.claude/usage-telemetry"
 STAMP="$HOOKS_DIR/.client-sha"
 LOCK="$HOOKS_DIR/.update-lock"
+FLOCK_FILE="$HOOKS_DIR/.update-lock.flock"
 LOG="$HOOKS_DIR/update.log"
 API="${TOKENFOLD_UPDATE_API:-https://api.github.com/repos/jaedync/tokenfold/commits?path=client&per_page=1}"
 TARBALL_BASE="${TOKENFOLD_UPDATE_TARBALL_BASE:-https://codeload.github.com/jaedync/tokenfold/tar.gz}"
 
 mkdir -p "$HOOKS_DIR" 2>/dev/null
+
+# Serialize single-flight execution with an OS-managed non-blocking flock
+# (released automatically by the kernel on exit, crash, signal, or reboot —
+# eliminating stale-lock TOCTOU races and PID-reuse wedges).
+if [ "${_TOKENFOLD_UPDATE_LOCKED:-}" != "1" ]; then
+  exec python3 -c '
+import fcntl, os, sys, uuid
+lock_file, script = sys.argv[1], sys.argv[2]
+fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    os._exit(0)
+os.set_inheritable(fd, True)
+env = dict(os.environ, _TOKENFOLD_UPDATE_LOCKED="1",
+           _TOKENFOLD_LOCK_TOKEN=f"{os.getpid()}-{uuid.uuid4().hex}")
+os.execve("/bin/sh", ["/bin/sh", script] + sys.argv[3:], env)
+' "$FLOCK_FILE" "$0" "$@"
+fi
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 
@@ -33,39 +53,35 @@ if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 100000 ]; th
   tail -c 50000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
 fi
 
-# Single-flight lock with PID liveness and owner-token verification.
-# Never steals a live updater's lock regardless of elapsed time, atomically
-# reclaims locks left behind by dead PIDs, and never deletes another run's
-# lock in its EXIT trap.
-acquire_lock() {
+# Back-compat guard for a legacy pre-flock .update-lock directory (held by an
+# older client version or external holder). Because this process already holds
+# FLOCK_FILE exclusively, no second new-style updater can race here.
+LOCK_TOKEN="${_TOKENFOLD_LOCK_TOKEN:-$$-$(date +%s)}"
+acquire_lock_dir() {
   if mkdir "$LOCK" 2>/dev/null; then
     return 0
   fi
   lock_pid=$(cat "$LOCK/pid" 2>/dev/null || true)
   case "$lock_pid" in
-    ""|*[!0-9]*)
-      # No valid PID recorded yet: only reclaim if abandoned >1 min (crashed
-      # right after mkdir, or legacy pre-PID lock directory).
+    "")
+      # Fresh empty lock dir (<=1 min) may belong to an older client in flight.
       [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] || return 1
       ;;
+    0|*[!0-9]*)
+      # PID 0 or non-numeric content is never a valid user process; reclaim.
+      ;;
     *)
-      # Holder is still alive — never steal an active update lock.
+      # Live PID still owns the legacy lock dir — never steal it.
       if kill -0 "$lock_pid" 2>/dev/null; then
         return 1
       fi
       ;;
   esac
-  stale="$LOCK.stale.$$"
-  if mv "$LOCK" "$stale" 2>/dev/null; then
-    rm -rf "$stale"
-    mkdir "$LOCK" 2>/dev/null && return 0
-  fi
-  return 1
+  rm -rf "$LOCK"
+  mkdir "$LOCK" 2>/dev/null
 }
 
-acquire_lock || exit 0
-
-LOCK_TOKEN="$$-$(python3 -c 'import uuid; print(uuid.uuid4().hex)' 2>/dev/null || date +%s)"
+acquire_lock_dir || exit 0
 printf '%s\n' "$$" > "$LOCK/pid"
 printf '%s\n' "$LOCK_TOKEN" > "$LOCK/token"
 
@@ -76,7 +92,15 @@ cleanup() {
     rm -rf "$LOCK"
   fi
 }
-trap cleanup EXIT INT TERM HUP
+on_signal() {
+  trap - EXIT
+  cleanup
+  exit "$1"
+}
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 # Latest client/ commit sha. Any network/HTTP/parse failure = silent skip.
 sha=$(curl -fsS -m 10 -H "User-Agent: tokenfold-update" "$API" 2>/dev/null \

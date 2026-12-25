@@ -83,11 +83,24 @@ def _month(epoch: float) -> tuple:
     return d.year, d.month
 
 
+def _utc_month_start(epoch: float) -> float:
+    d = datetime.fromtimestamp(epoch, timezone.utc)
+    return d.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+_ROLLOVER_GRACE_S = 6 * 3600
+
+
 def _billed(span) -> float:
     """Billed rise over [(epoch, usd), ...] readings, across a rollover too."""
     total = 0.0
+    rolled_months = set()
     for (ta, a), (tb, b) in zip(span, span[1:]):
-        rollover = b < a and (b < a * ROLLOVER_SHARE or _month(ta) != _month(tb))
+        mb = _month(tb)
+        in_grace = (tb - _utc_month_start(tb)) < _ROLLOVER_GRACE_S and mb not in rolled_months
+        rollover = b < a and (b < a * ROLLOVER_SHARE or _month(ta) != mb or in_grace)
+        if rollover:
+            rolled_months.add(mb)
         total += b if rollover else b - a
     return total
 

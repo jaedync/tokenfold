@@ -275,6 +275,102 @@ class SelfUpdaterLifecycleTest(_ShellFixture):
         self.assertTrue(lock_dir.exists(), "EXIT trap must not delete another run's lock")
         self.assertEqual((lock_dir / "token").read_text().strip(), "second-run-token")
 
+    def test_sigterm_exits_without_continuing_unlocked(self):
+        """Review High #1: SIGTERM must clean up and exit non-zero, never continue unlocked."""
+        sha = "e" * 40
+        ran_marker = self.tmp / "installer-ran-sigterm"
+        api_uri, tar_uri = self._make_update_fixture(
+            sha,
+            f"#!/usr/bin/env bash\ntouch {json.dumps(str(ran_marker))}\nexit 0\n",
+        )
+        bin_dir = self.tmp / "sigterm-bin"
+        bin_dir.mkdir()
+        lock_pid = self.hooks_dir / ".update-lock" / "pid"
+        mock_curl = bin_dir / "curl"
+        mock_curl.write_text(
+            "#!/bin/sh\n"
+            f"pid=$(cat {json.dumps(str(lock_pid))} 2>/dev/null || true)\n"
+            "[ -n \"$pid\" ] && kill -TERM \"$pid\" 2>/dev/null || true\n"
+            f"printf '%s' '[{{\"sha\":\"{sha}\"}}]'\n"
+            "exit 0\n"
+        )
+        mock_curl.chmod(0o755)
+
+        proc = subprocess.run(
+            [SH, str(UPDATER_SRC)],
+            capture_output=True,
+            text=True,
+            env=self._base_env({
+                "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                "TOKENFOLD_UPDATE_API": api_uri,
+                "TOKENFOLD_UPDATE_TARBALL_BASE": tar_uri,
+            }),
+            timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0, "SIGTERM must terminate updater non-zero")
+        self.assertFalse(ran_marker.exists(), "updater must not run installer after SIGTERM")
+        self.assertFalse((self.hooks_dir / ".client-sha").exists())
+        self.assertFalse((self.hooks_dir / ".update-lock").exists())
+
+    def test_concurrent_updaters_on_dead_lock_serialize_strictly(self):
+        """Review High #2: concurrent updaters racing on a dead lock must run installer once."""
+        sha = "f" * 40
+        runs_log = self.tmp / "concurrent-runs.log"
+        api_uri, tar_uri = self._make_update_fixture(
+            sha,
+            "#!/usr/bin/env bash\n"
+            f"printf 'RUN\\n' >> {json.dumps(str(runs_log))}\n"
+            "exit 0\n",
+        )
+        dead = subprocess.Popen([PYTHON, "-c", "pass"])
+        dead.wait(timeout=10)
+        lock_dir = self.hooks_dir / ".update-lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "pid").write_text(f"{dead.pid}\n")
+        (lock_dir / "token").write_text("dead-concurrent\n")
+
+        env = self._base_env({
+            "TOKENFOLD_UPDATE_API": api_uri,
+            "TOKENFOLD_UPDATE_TARBALL_BASE": tar_uri,
+        })
+        procs = [
+            subprocess.Popen([SH, str(UPDATER_SRC)], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env)
+            for _ in range(4)
+        ]
+        for p in procs:
+            _, err = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, err)
+        self.assertTrue(runs_log.exists())
+        self.assertEqual(runs_log.read_text().splitlines(), ["RUN"])
+
+    def test_pid_zero_in_lock_dir_is_reclaimed_not_wedged(self):
+        """Review Medium #5: pid=0 in .update-lock/pid must never wedge self-updates."""
+        sha = "1" * 40
+        ran_marker = self.tmp / "installer-ran-pid0"
+        api_uri, tar_uri = self._make_update_fixture(
+            sha,
+            f"#!/usr/bin/env bash\ntouch {json.dumps(str(ran_marker))}\nexit 0\n",
+        )
+        lock_dir = self.hooks_dir / ".update-lock"
+        lock_dir.mkdir(parents=True)
+        (lock_dir / "pid").write_text("0\n")
+        (lock_dir / "token").write_text("zero-pid\n")
+
+        proc = subprocess.run(
+            [SH, str(UPDATER_SRC)],
+            capture_output=True,
+            text=True,
+            env=self._base_env({
+                "TOKENFOLD_UPDATE_API": api_uri,
+                "TOKENFOLD_UPDATE_TARBALL_BASE": tar_uri,
+            }),
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue(ran_marker.exists(), "pid=0 lock must be reclaimed")
+        self.assertEqual((self.hooks_dir / ".client-sha").read_text(), sha)
+
 
 class HookPushDebounceTest(_ShellFixture):
     def test_undebounced_stop_hook_updates_stamp_so_post_tool_use_debounces(self):

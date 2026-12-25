@@ -1047,10 +1047,12 @@ def _store_usage_sync(body: dict) -> dict:
 
     # Preserve legacy enterprise permissions, but never let receipt-stamped
     # personal sources overwrite a managed provider observation or its history.
-    from .claude_usage import store_snapshot
+    from .claude_usage import managed_source_owns_usage, store_snapshot
     now = store_snapshot(usage, time.time(), "client", history=True)
     if now is None:
-        return {"status": "ignored_managed_source", "updated_at": None}
+        status = ("ignored_managed_source"
+                  if managed_source_owns_usage(get_conn()) else "ignored_stale")
+        return {"status": status, "updated_at": None}
 
     # The monthly hero/billing meter also depends on this observation, not
     # only the separately polled quota gauges.

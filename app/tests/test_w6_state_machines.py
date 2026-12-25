@@ -181,6 +181,41 @@ class TF06OAuthQuotaStateMachineTest(TempDBTestCase):
             self.assertIsNone(body["weekly_pace"])
         self.assertNotIn("limit_window", rl_old)
 
+    def test_minute_scrub_and_invalid_window_align_between_snapshot_and_runway(self):
+        """Review Medium #4: minute-scrubbed reset and invalid observations align across surfaces."""
+        from app.api import _oauth_snapshot
+        from app.runway_windows import claude_windows
+
+        # (a) Raw resets_at is 08:00:45Z (scrubs to 08:00:00Z); now is 08:00:30Z.
+        now = datetime(2026, 7, 2, 8, 0, 30, tzinfo=timezone.utc).timestamp()
+        obs = now - 60
+        usage = {
+            "five_hour": {"utilization": 42.0, "resets_at": "2026-07-02T08:00:45+00:00"},
+            "seven_day": {"utilization": 20.0, "resets_at": "2026-07-08T08:00:00+00:00"},
+        }
+        oauth, _ = _oauth_snapshot(usage, _iso(obs), "meridian-oauth", obs, now=now, conn=self.conn)
+        by_key = {b["key"]: b for b in oauth["buckets"]}
+        self.assertFalse(by_key["five_hour"]["window_valid"])
+        self.assertEqual(by_key["five_hour"]["window_state"], "expired")
+        self.assertIsNone(by_key["five_hour"]["pct"])
+        self.assertIsNone(by_key["five_hour"]["pace"])
+        rw = {w["id"]: w for w in claude_windows(oauth, now)}
+        self.assertTrue(rw["claude:five_hour"]["stale"])
+        self.assertIsNone(rw["claude:five_hour"]["pct"])
+
+        # (b) Future observation (observed > now): invalid on snapshot AND stale=True on runway.
+        future_obs = now + 60
+        usage_valid_reset = {
+            "seven_day": {"utilization": 25.0, "resets_at": "2026-07-08T08:00:00+00:00"},
+        }
+        oauth_f, _ = _oauth_snapshot(usage_valid_reset, _iso(future_obs), "meridian-oauth",
+                                     future_obs, now=now, conn=self.conn)
+        self.assertFalse(oauth_f["weekly_window_valid"])
+        self.assertEqual(oauth_f["weekly_window_state"], "invalid")
+        self.assertIsNone(oauth_f["weekly_pct"])
+        rw_f = {w["id"]: w for w in claude_windows(oauth_f, now)}
+        self.assertTrue(rw_f["claude:seven_day"]["stale"])
+
 
 class TF09EnterpriseMeterStateMachineTest(TempDBTestCase):
     """TF-09: Enterprise monthly billing meter authority, freshness, and pacing."""
@@ -364,6 +399,69 @@ class TF09EnterpriseMeterStateMachineTest(TempDBTestCase):
         self.assertEqual(hero_after["value"], 5.0)
         self.assertEqual(len(pts_after), 1)
         self.assertEqual(pts_after[0][1], 0.5)
+
+    def test_skewed_carryover_and_historical_now_scoping(self):
+        """Review High #3: clock-skewed carry-over is suppressed and future months never leak."""
+        from app.extra_usage import record_meter_reading, resolve_enterprise_month_state
+        from app.month_trajectory import month_points
+        from app.monthly_budget import _month_bounds_utc
+
+        # (a) Prior month ends at $950; +90 s clock-skewed carry-over lands at 00:02:00Z
+        # while now = 00:00:30Z.
+        record_meter_reading(
+            self.conn, "vm-a",
+            {"used_credits": 95000.0, "monthly_limit": 100000.0},
+            self._epoch("2026-06-30T23:55:00"),
+        )
+        record_meter_reading(
+            self.conn, "vm-a",
+            {"used_credits": 95100.0, "monthly_limit": 100000.0},
+            self._epoch("2026-07-01T00:02:00"),
+        )
+        now = self._epoch("2026-07-01T00:00:30")
+        state = resolve_enterprise_month_state(self.conn, now)
+        m_start, _, m_label, _ = _month_bounds_utc(now)
+        pts = month_points(self.conn, m_start, m_label, 1000.0, now)
+        self.assertEqual(state.source, "estimate")
+        self.assertFalse(state.fresh)
+        self.assertEqual(pts, [])
+
+        # (b) Historical read at 2026-06-15 must ignore a July reading.
+        record_meter_reading(
+            self.conn, "vm-a",
+            {"used_credits": 12300.0, "monthly_limit": 100000.0},
+            self._epoch("2026-07-15T12:00:00"),
+        )
+        record_meter_reading(
+            self.conn, "vm-a",
+            {"used_credits": 4500.0, "monthly_limit": 100000.0},
+            self._epoch("2026-06-15T10:00:00"),
+        )
+        hist = resolve_enterprise_month_state(self.conn, self._epoch("2026-06-15T12:00:00"))
+        self.assertEqual(hist.source, "meter")
+        self.assertEqual(hist.meter["used_usd"], 45.0)
+
+    def test_low_spend_rollover_with_midnight_heartbeat_stays_positive(self):
+        """Review Medium #6: low-spend rollover after a midnight heartbeat never bills negative."""
+        from app.extra_usage import record_meter_reading
+        from app.meter_gap import _billed
+
+        t_june = self._epoch("2026-06-30T23:55:00")
+        t_july_carry = self._epoch("2026-07-01T00:05:00")
+        t_july_drop = self._epoch("2026-07-01T00:30:00")
+
+        # Positive unchanged balance 10 min after midnight is NOT eagerly duplicated.
+        self.assertTrue(record_meter_reading(
+            self.conn, "vm-a", {"used_credits": 1000.0, "monthly_limit": 50000.0}, t_june))
+        self.assertFalse(record_meter_reading(
+            self.conn, "vm-a", {"used_credits": 1000.0, "monthly_limit": 50000.0}, t_july_carry))
+
+        # Even if a heartbeat landed inside the grace window before dropping $10 -> $8,
+        # _billed treats the first drop inside rollover grace as a rollover (+$8, not -$2).
+        self.assertEqual(
+            _billed([(t_june, 10.0), (t_july_carry, 10.0), (t_july_drop, 8.0)]),
+            8.0,
+        )
 
 
 class TF13RollupQueueStateMachineTest(TempDBTestCase):

@@ -134,23 +134,25 @@ def _backfill_if_needed():
             logger.warning("rebuilt %d/%d days (%.0f s)", i, len(days), time.monotonic() - started)
     if failed:
         logger.error("daily rollup rebuild incomplete: %d of %d days failed", len(failed), len(days))
-        from . import rollup_queue
-        with write_txn(conn):
-            remaining = sorted((queued_rollup_days(conn) - succeeded) | set(failed))
-            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
-                         (ROLLUP_DAYS_KEY, json.dumps(remaining)))
-            # Narrow full-rebuild marker to only the remaining failed days once
-            # daily_summary has materialized rows, so next startup skips good days.
-            if every_day and succeeded and conn.execute("SELECT 1 FROM daily_summary LIMIT 1").fetchone():
-                conn.execute("DELETE FROM meta WHERE key='daily_summary_rebuild_pending'")
-        rollup_queue.clear_durable_cache(succeeded)
+        from . import db as _db, rollup_queue
+        with _db.WRITE_LOCK:
+            with write_txn(conn):
+                remaining = sorted((queued_rollup_days(conn) - succeeded) | set(failed))
+                conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                             (ROLLUP_DAYS_KEY, json.dumps(remaining)))
+                # Narrow full-rebuild marker to only the remaining failed days once
+                # daily_summary has materialized rows, so next startup skips good days.
+                if every_day and succeeded and conn.execute("SELECT 1 FROM daily_summary LIMIT 1").fetchone():
+                    conn.execute("DELETE FROM meta WHERE key='daily_summary_rebuild_pending'")
+            rollup_queue.clear_durable_cache(succeeded)
         return
-    from . import rollup_queue
-    with write_txn(conn):
-        # A full rebuild also covered the queued days.
-        conn.execute("DELETE FROM meta WHERE key IN "
-                     "('daily_summary_rebuild_pending', ?)", (ROLLUP_DAYS_KEY,))
-    rollup_queue.clear_durable_cache()
+    from . import db as _db, rollup_queue
+    with _db.WRITE_LOCK:
+        with write_txn(conn):
+            # A full rebuild also covered the queued days.
+            conn.execute("DELETE FROM meta WHERE key IN "
+                         "('daily_summary_rebuild_pending', ?)", (ROLLUP_DAYS_KEY,))
+        rollup_queue.clear_durable_cache()
     logger.warning("daily rollups rebuilt in %.0f s", time.monotonic() - started)
 
 
