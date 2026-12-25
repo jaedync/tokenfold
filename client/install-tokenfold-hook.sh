@@ -212,16 +212,21 @@ if [ "$VERIFY_ONLY" -eq 0 ]; then
   mkdir -p "$HOOKS_DIR"
   [ -f "$SCRIPT_DIR/claude-stats-push.py" ]   || die "missing $SCRIPT_DIR/claude-stats-push.py (run from a tokenfold checkout's client/ dir)"
   [ -f "$SCRIPT_DIR/tokenfold-usage-push.sh" ] || die "missing $SCRIPT_DIR/tokenfold-usage-push.sh"
-  cp "$SCRIPT_DIR/claude-stats-push.py"    "$HOOKS_DIR/tokenfold-push.py"
-  cp "$SCRIPT_DIR/tokenfold-usage-push.sh" "$HOOKS_DIR/tokenfold-usage-push.sh"
-  chmod +x "$HOOKS_DIR/tokenfold-usage-push.sh"
+  # Replace by rename, never write into the installed file: the updater that
+  # runs this installer is one of them, and sh reads a script as it goes.
+  install_script() {
+    cp "$SCRIPT_DIR/$1" "$HOOKS_DIR/.$2.new"
+    chmod "$3" "$HOOKS_DIR/.$2.new"
+    mv -f "$HOOKS_DIR/.$2.new" "$HOOKS_DIR/$2"
+  }
+  install_script claude-stats-push.py    tokenfold-push.py       644
+  install_script tokenfold-usage-push.sh tokenfold-usage-push.sh 755
 
   # Self-updater (optional file so older checkouts still install cleanly).
   # Once present, the wrapper spawns it after each push and this machine
   # tracks GitHub main without further manual installs.
   if [ -f "$SCRIPT_DIR/tokenfold-update.sh" ]; then
-    cp "$SCRIPT_DIR/tokenfold-update.sh" "$HOOKS_DIR/tokenfold-update.sh"
-    chmod +x "$HOOKS_DIR/tokenfold-update.sh"
+    install_script tokenfold-update.sh tokenfold-update.sh 755
   fi
 
   # hook.sh wrapper — stamps the machine name, then execs the detaching pusher.
@@ -330,7 +335,9 @@ PY
     install_watch_agent
   elif [ "$(uname -s)" = "Darwin" ] && [ -f "$LAUNCH_AGENTS/$WATCH_LABEL.plist" ]; then
     echo "reloading existing resident watcher ($WATCH_LABEL)…"
-    install_watch_agent
+    # A failure (no GUI session) must not fail the update: every later push
+    # would install again. The hooks report until the next login loads it.
+    ( install_watch_agent ) || warn "could not reload the resident watcher; it starts again at the next login"
   fi
 fi
 

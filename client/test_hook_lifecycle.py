@@ -94,15 +94,58 @@ class InstallerLifecycleTest(_ShellFixture):
         backups = list(self.home.glob("claude-stats-push.py.bak-tokenfold-*"))
         self.assertEqual(len(backups), 1)
 
+    def test_failed_automatic_watch_reload_does_not_fail_the_update(self):
+        """With no GUI session launchctl fails. A self-update must still finish,
+        or each push downloads and installs again. --watch still fails."""
+        proc, _ = self._run_with_mock_launchctl("exit 1")
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("could not reload the resident watcher", proc.stdout)
+        proc, _ = self._run_with_mock_launchctl("exit 1", "--watch")
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_installer_replaces_scripts_and_never_writes_into_them(self):
+        """The updater runs while the installer replaces it: sh reads a script
+        as it goes, so the running file must keep its content."""
+        self.hooks_dir.mkdir(parents=True)
+        names = ("tokenfold-update.sh", "tokenfold-usage-push.sh", "tokenfold-push.py")
+        for name in names:
+            (self.hooks_dir / name).write_text("# old\n")
+        running = [open(self.hooks_dir / name) for name in names]
+        proc, _ = self._run_with_mock_launchctl("exit 0")
+        old = [f.read() for f in running]
+        for f in running:
+            f.close()
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertEqual(old, ["# old\n"] * 3)
+        self.assertEqual((self.hooks_dir / names[0]).read_text(), UPDATER_SRC.read_text())
+        self.assertTrue(os.access(self.hooks_dir / names[0], os.X_OK))
+        self.assertTrue(os.access(self.hooks_dir / names[1], os.X_OK))
+        self.assertEqual(sorted(p.name for p in self.hooks_dir.iterdir()),
+                         sorted([*names, "hook.sh"]))
+
     def test_installer_reloads_existing_watch_agent_without_watch_flag(self):
         """TF-26 Conflict 2b: updating scripts reloads an existing watch LaunchAgent."""
+        proc, launchctl_log = self._run_with_mock_launchctl("exit 0")
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertTrue(launchctl_log.exists(), "launchctl must reload existing watch agent")
+        calls = launchctl_log.read_text().splitlines()
+        self.assertTrue(
+            any("bootout" in ln and "com.jaedynchilton.tokenfold-watch" in ln for ln in calls),
+            calls,
+        )
+        self.assertTrue(
+            any("bootstrap" in ln and "com.jaedynchilton.tokenfold-watch.plist" in ln for ln in calls),
+            calls,
+        )
+
+    def _run_with_mock_launchctl(self, result, *args):
         la_dir = self.home / "Library" / "LaunchAgents"
-        la_dir.mkdir(parents=True)
+        la_dir.mkdir(parents=True, exist_ok=True)
         existing_plist = la_dir / "com.jaedynchilton.tokenfold-watch.plist"
         existing_plist.write_text("<plist>old</plist>\n")
 
         bin_dir = self.tmp / "mock-bin"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         launchctl_log = self.tmp / "launchctl.log"
 
         mock_uname = bin_dir / "uname"
@@ -111,7 +154,7 @@ class InstallerLifecycleTest(_ShellFixture):
 
         mock_launchctl = bin_dir / "launchctl"
         mock_launchctl.write_text(
-            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {json.dumps(str(launchctl_log))}\nexit 0\n"
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {json.dumps(str(launchctl_log))}\n{result}\n"
         )
         mock_launchctl.chmod(0o755)
 
@@ -130,23 +173,14 @@ class InstallerLifecycleTest(_ShellFixture):
                 "test-secret-token",
                 "--no-push",
                 "--keep-legacy",
+                *args,
             ],
             capture_output=True,
             text=True,
             env=env,
             timeout=30,
         )
-        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertTrue(launchctl_log.exists(), "launchctl must reload existing watch agent")
-        calls = launchctl_log.read_text().splitlines()
-        self.assertTrue(
-            any("bootout" in ln and "com.jaedynchilton.tokenfold-watch" in ln for ln in calls),
-            calls,
-        )
-        self.assertTrue(
-            any("bootstrap" in ln and "com.jaedynchilton.tokenfold-watch.plist" in ln for ln in calls),
-            calls,
-        )
+        return proc, launchctl_log
 
 
 class SelfUpdaterLifecycleTest(_ShellFixture):
