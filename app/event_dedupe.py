@@ -369,7 +369,8 @@ def mark_mirror_sessions(conn: sqlite3.Connection) -> set[str]:
 
 
 def record_mirror_sessions(message_ids: set[str] | None = None, *,
-                           since_epoch: float | None = None) -> set[str]:
+                           since_epoch: float | None = None,
+                           background: bool = False) -> set[str]:
     """Mark new twin sessions in their own transaction; return days to re-roll.
 
     Ingest calls this for every batch, an all-duplicate retry included, and
@@ -377,10 +378,23 @@ def record_mirror_sessions(message_ids: set[str] | None = None, *,
     failed after its events committed. Never raises: ingest is durable and
     the sweep timer must stay alive.
     """
-    from .db import get_conn, write_txn
+    from .db import background_write, get_conn, read_conn, shutting_down, write_txn
     if message_ids is not None and not message_ids:
         return set()
     try:
+        if background:
+            if shutting_down():
+                return set()
+            with read_conn() as rconn:
+                found = find_mirror_sessions(rconn, message_ids, since_epoch=since_epoch)
+            if not found:
+                return set()
+            with background_write() as conn:
+                if conn is None:
+                    return set()
+                _insert_mirror_sessions(conn, found)
+            with read_conn() as rconn:
+                return session_days(rconn, found)
         # Scan outside the write lock; a race only repeats a harmless insert.
         found = find_mirror_sessions(get_conn(), message_ids, since_epoch=since_epoch)
         if not found:

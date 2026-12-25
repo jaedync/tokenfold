@@ -630,30 +630,39 @@ def _build_recent_sessions(conn, pred, limit=25, enterprise=False):
         st["min_ts"] = min(st["min_ts"], r["min_ts"])
         st["max_ts"] = max(st["max_ts"], r["max_ts"])
 
+    top_sessions = sorted(sessions.values(), key=lambda x: -x["max_ts"])[:limit]
+    if not top_sessions:
+        return []
+    top_ids = [st["session_id"] for st in top_sessions]
+    id_placeholders = ",".join("?" for _ in top_ids)
+
     # AI-assigned names (from ai-title transcript records) as the base layer;
-    # explicit Claude Desktop titles overlay them.
+    # explicit Claude Desktop titles overlay them. Filter to the selected 25 IDs
+    # so title lookups stay O(limit) instead of scanning both full tables.
     prompt_counts = {r["session_id"]: r["n"] for r in conn.execute(
         f"SELECT session_id, COUNT(*) as n FROM events "
-        f"WHERE is_human_prompt=1 AND session_id IS NOT NULL AND {pred} "
+        f"WHERE is_human_prompt=1 AND session_id IN ({id_placeholders}) AND {pred} "
         f"AND {counts_as_activity()} "
-        f"AND ts_epoch >= ? GROUP BY session_id", (cutoff_epoch,))}
+        f"AND ts_epoch >= ? GROUP BY session_id", (*top_ids, cutoff_epoch))}
 
     titles = {r["session_id"]: r["title"] for r in conn.execute(
-        "SELECT session_id, title FROM session_titles")}
+        f"SELECT session_id, title FROM session_titles "
+        f"WHERE session_id IN ({id_placeholders})", top_ids)}
     titles.update({r["cli_session_id"]: r["title"] for r in conn.execute(
-        "SELECT cli_session_id, title FROM desktop_sessions "
-        "WHERE title IS NOT NULL AND title != ''")})
+        f"SELECT cli_session_id, title FROM desktop_sessions "
+        f"WHERE cli_session_id IN ({id_placeholders}) "
+        f"AND title IS NOT NULL AND title != ''", top_ids)})
 
     project_names = _make_display_names(
-        sorted({st["project_dir"] for st in sessions.values() if st["project_dir"]}))
+        sorted({st["project_dir"] for st in top_sessions if st["project_dir"]}))
 
     session_identities = {
-        identity for session in sessions.values()
+        identity for session in top_sessions
         for identity in session["_model_cost"]
     }
     display_names = _conditional_model_names(session_identities)
     out = []
-    for st in sorted(sessions.values(), key=lambda x: -x["max_ts"])[:limit]:
+    for st in top_sessions:
         duration_s = max(0.0, st["max_ts"] - st["min_ts"])
         burn = round(st["cost"] / (duration_s / 3600), 2) if duration_s >= 300 else None
         primary_identity = (max(st["_model_cost"], key=st["_model_cost"].get)
@@ -851,10 +860,12 @@ def _build_hourly(conn, pred: str, enterprise: bool = False) -> list[dict]:
             hourly_list[idx]["prompts"] = r["cnt"]
 
     for r in conn.execute(
-        f"SELECT CAST(ts_epoch / 3600 AS INTEGER) * 3600 as bucket, COUNT(*) as cnt "
-        f"FROM tool_uses WHERE ts_epoch>=? AND ts_epoch<? "
-        f"AND session_id IN (SELECT session_id FROM events WHERE {pred}) "
-        f"AND {counts_as_activity('tool_uses')} "
+        f"SELECT CAST(t.ts_epoch / 3600 AS INTEGER) * 3600 as bucket, COUNT(*) as cnt "
+        f"FROM tool_uses AS t "
+        f"JOIN events AS e ON e.uuid = t.event_uuid "
+        f"WHERE t.ts_epoch>=? AND t.ts_epoch<? "
+        f"AND {pred} "
+        f"AND {counts_as_activity('t')} "
         "GROUP BY bucket", (h_start_epoch, h_end_epoch),
     ):
         idx = epoch_to_idx.get(r["bucket"])
@@ -1115,7 +1126,8 @@ def _served_model_chips_safe(conn, pred: str, cutoff_date: str) -> dict:
     empty = {"all": {}, "14d": {}, "today": {}}
     try:
         return served_model_chips(
-            conn, pred, cutoff_date, datetime.now(TZ).strftime("%Y-%m-%d"))
+            conn, pred, cutoff_date, datetime.now(TZ).strftime("%Y-%m-%d"),
+            use_cache=True)
     except Exception:
         logger.exception("served-model chip build failed, chips omitted")
         return empty
@@ -1137,20 +1149,46 @@ _LAST_ACTIVE_PER_MACHINE_SQL = (
     "ORDER BY ts_epoch DESC LIMIT 1")
 
 
-def _machine_last_active(conn, pred: str) -> list[tuple[str, float]]:
+def _machine_last_active(conn, pred: str,
+                         scope_machines: set[str] | None = None) -> list[tuple[str, float]]:
     """(source_machine, newest active ts_epoch) for each machine with a row
     that passes pred. Same answer as GROUP BY source_machine with MAX(ts_epoch)
     (pinned by test_machine_last_active), which read every event: 2.8 s of each
-    personal build in production (2026-11-13); this takes 0.18 s there. A
-    scope with few rows on a busy machine walks more of that machine's rows
-    (enterprise: 1.07 s before, 1.28 s after)."""
+    personal build in production (2026-11-13); this takes 0.18 s there. When
+    scope_machines is supplied (from daily_summary + 24h tail), out-of-scope
+    machines are skipped entirely instead of walking their full history."""
     sql = _LAST_ACTIVE_PER_MACHINE_SQL.format(pred=pred, activity=counts_as_activity())
+    if scope_machines is None:
+        machines = [m for (m,) in conn.execute(_DISTINCT_MACHINES_SQL).fetchall()]
+    else:
+        machines = sorted(scope_machines)
     out = []
-    for (machine,) in conn.execute(_DISTINCT_MACHINES_SQL).fetchall():
+    for machine in machines:
         row = conn.execute(sql, (machine,)).fetchone()
         if row is not None:
             out.append((machine, row[0]))
     return out
+
+
+def _recent_scope_machines(conn, pred: str, since_epoch: float) -> set[str]:
+    """Raw source_machine names with recent activity in this scope (24h tail
+    not yet guaranteed to be rolled into daily_summary)."""
+    found: set[str] = set()
+    for (m,) in conn.execute(
+        f"SELECT DISTINCT source_machine FROM events "
+        f"WHERE type='assistant' AND request_id IS NOT NULL "
+        f"AND ts_epoch >= ? AND {pred} AND source_machine IS NOT NULL",
+        (since_epoch,),
+    ):
+        found.add(m)
+    for (m,) in conn.execute(
+        f"SELECT DISTINCT source_machine FROM events "
+        f"WHERE is_human_prompt = 1 AND ts_epoch >= ? "
+        f"AND {pred} AND source_machine IS NOT NULL",
+        (since_epoch,),
+    ):
+        found.add(m)
+    return found
 
 
 def _build_dashboard_data_inner(scope: str = DEFAULT_SCOPE) -> dict:
@@ -1223,6 +1261,7 @@ def _build_dashboard_data_from_conn(scope, conn) -> dict:
     })
     mach_daily_cost: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     machine_set: set[str] = set()
+    raw_scope_machines: set[str] = set()
 
     daily_map: dict[str, dict] = {}
 
@@ -1350,6 +1389,7 @@ def _build_dashboard_data_from_conn(scope, conn) -> dict:
         # ── machine_json ──
         mach_data = json.loads(row["machine_json"] or "{}")
         for raw_mname, md in mach_data.items():
+            raw_scope_machines.add(raw_mname)
             mname = canonical_machine(raw_mname)
             machine_set.add(mname)
             ma = mach_all[mname]
@@ -1585,10 +1625,14 @@ def _build_dashboard_data_from_conn(scope, conn) -> dict:
 
     # ── Last active timestamp (global + per machine) ──
     # daily_summary can't answer "active in last 15 minutes" — needs minute-grain
-    # timestamps from raw events. Indexed on source_machine, cheap.
+    # timestamps from raw events. Restrict candidate machines to those seen in
+    # this scope's daily_summary plus a 24h tail so out-of-scope machines are
+    # never walked end-to-end.
+    scope_candidates = raw_scope_machines | _recent_scope_machines(
+        conn, pred, _time.time() - 86400)
     machine_last_active: dict[str, float] = {}
     last_active_ts = None
-    for machine, ts in _machine_last_active(conn, pred):
+    for machine, ts in _machine_last_active(conn, pred, scope_machines=scope_candidates):
         if ts:
             mkey = canonical_machine(machine)
             # variants of one machine merge: keep the most recent timestamp
@@ -1726,14 +1770,20 @@ def stop_sweeps(timeout: float = 0.0):
     deadline = _time.monotonic() + timeout
     for t in list(_sweep_timers):
         t.cancel()
-        if t is not threading.current_thread():
+        if t is not threading.current_thread() and t.is_alive():
             t.join(max(0.0, deadline - _time.monotonic()))
     _sweep_timers.clear()
+
+
+def _prune_sweep_timers() -> None:
+    """Drop finished timers so _sweep_timers stays O(active timers)."""
+    _sweep_timers[:] = [t for t in _sweep_timers if t.is_alive()]
 
 
 def _schedule_periodic_sweep():
     if _sweeps_stopped.is_set():
         return
+    _prune_sweep_timers()
     delay = PERIODIC_SWEEP_INTERVAL + _jitter()
     t = threading.Timer(delay, _run_periodic_sweep)
     t.daemon = True
@@ -1744,6 +1794,7 @@ def _schedule_periodic_sweep():
 def _schedule_full_sweep():
     if _sweeps_stopped.is_set():
         return
+    _prune_sweep_timers()
     delay = FULL_SWEEP_INTERVAL + _jitter()
     t = threading.Timer(delay, _run_full_sweep)
     t.daemon = True
@@ -1760,24 +1811,28 @@ def _run_periodic_sweep():
         return
 
     try:
+        from .db import shutting_down
         from .summarizer import summarize_days
         today = datetime.now(TZ)
         days = [(today - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
         # Repairs a Meridian twin mark that ingest logged and skipped.
-        # Starts from recent Pi rows (time-indexed), then looks up their SDK
-        # twins by message ID, so cost does not grow with Claude Code history.
-        from .db import get_conn
+        # Starts from recent Pi rows (time-indexed) on read_conn, then looks up
+        # their SDK twins by message ID without holding the shared connection.
         from .event_dedupe import record_mirror_sessions, recent_pi_message_ids
-        recent_ids = recent_pi_message_ids(get_conn(), _time.time() - 7 * 86400)
-        extra = record_mirror_sessions(recent_ids)
-        summarize_days(days + sorted(extra - set(days)))
-        trigger_eager_rebuild()
+        with read_conn() as rconn:
+            recent_ids = recent_pi_message_ids(rconn, _time.time() - 7 * 86400)
+        extra = record_mirror_sessions(recent_ids, background=True)
+        summarize_days(days + sorted(extra - set(days)), background=True)
+        if not shutting_down():
+            trigger_eager_rebuild()
     except Exception:
         # Swallowing keeps the timer alive; logging keeps the failure visible
         # (the 2026-07-12 wipe died silently behind a bare `pass`).
         logger.exception("hourly sweep failed — last-7-days re-roll aborted")
     try:
-        checkpoint_wal()
+        from .db import shutting_down
+        if not shutting_down():
+            checkpoint_wal()
     except Exception:
         logger.warning("hourly WAL checkpoint failed", exc_info=True)
     _schedule_periodic_sweep()
@@ -1787,10 +1842,12 @@ def _run_full_sweep():
     """Recompute all daily summaries."""
     global _last_full_sweep
     try:
+        from .db import shutting_down
         from .summarizer import summarize_days
-        summarize_days(None)  # all days
-        _last_full_sweep = _time.time()
-        trigger_eager_rebuild()
+        summarize_days(None, background=True)  # all days, streamed day-by-day on read_conn
+        if not shutting_down():
+            _last_full_sweep = _time.time()
+            trigger_eager_rebuild()
     except Exception:
         logger.exception("full sweep failed — all-days daily_summary rebuild "
                          "aborted (table preserved; rebuild retries in 24h)")

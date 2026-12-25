@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 from .config import ENTERPRISE_PRED, IDLE_THRESHOLD_S, TZ_NAME
 from contextlib import contextmanager
 
-from .db import DatabaseClosed, background_write, get_conn, read_conn, write_txn
+from .db import (DatabaseClosed, background_write, get_conn, read_conn,
+                 shutting_down, write_txn)
 from .event_dedupe import canonical_assistant_predicate, counts_as_activity
 from .pricing import (compute_cost, display_model, display_model_for_row,
                       effective_geo, load_pricing, reported_cost)
@@ -441,13 +442,23 @@ def summarize_days(days: list[str] | None = None, *, background: bool = False):
     if not background:
         _summarize(get_conn(), days, write_txn)
         return
-    if days is None:
-        raise ValueError("a background re-roll needs explicit days")
     # Background threads read on their own connection and write through
     # background_write: close_conn() under a running statement on the shared
     # connection crashes the process (review 2026-11-13, exit 139).
-    with read_conn() as conn:
-        _summarize(conn, days, _background_txn)
+    # Stream day-by-day so full sweeps bound peak memory to one day and stop
+    # cleanly between days if shutdown starts.
+    if days is None:
+        with read_conn() as conn:
+            target_days = [r["day"] for r in conn.execute(
+                "SELECT DISTINCT day FROM events ORDER BY day"
+            )]
+    else:
+        target_days = list(days)
+    for day in target_days:
+        if shutting_down():
+            return
+        with read_conn() as conn:
+            _summarize(conn, [day], _background_txn)
 
 
 @contextmanager

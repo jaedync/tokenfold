@@ -2,6 +2,7 @@
 POST /api/usage - store OAuth usage data from client.
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -439,6 +440,7 @@ def ingest(req: IngestRequest):
     accepted = 0
     duplicates = 0
     touched_days: set[str] = set()
+    sig_days: set[str] = set()
     message_ids: set[str] = set()
     reply_sessions: set[str] = set()
 
@@ -467,6 +469,8 @@ def ingest(req: IngestRequest):
             continue
         event_rows.append(tuple(row[c] for c in EVENT_COLS))
         touched_days.add(row["day"])
+        if row["sig_header"] is not None:
+            sig_days.add(row["day"])
         if isinstance(row["message_id"], str):
             message_ids.add(row["message_id"])
         if (row["type"] == "assistant" and row["session_id"]
@@ -530,6 +534,9 @@ def ingest(req: IngestRequest):
     if accepted > 0 or marked_days:
         from . import rollup_queue
         today = datetime.now(TZ).strftime("%Y-%m-%d")
+        if accepted > 0 and any(d < today for d in sig_days):
+            from .served_models import invalidate_closed_chips_cache
+            invalidate_closed_chips_cache()
         if accepted == 0:
             touched_days = set()
         try:
@@ -919,6 +926,9 @@ def backfill(req: BackfillRequest):
     if days_to_roll:
         from .summarizer import summarize_days
         summarize_days(sorted(days_to_roll))
+    if updated_sig_headers:
+        from .served_models import invalidate_closed_chips_cache
+        invalidate_closed_chips_cache()
     if days_to_roll or updated_titles or updated_sig_headers:
         from .aggregator import trigger_eager_rebuild
         trigger_eager_rebuild()
@@ -947,11 +957,8 @@ def store_claude_limits(req: ClaudeUsageRequest = Depends(parse_claude_usage)):
     return store_claude_usage(req)
 
 
-@router.post("/api/usage", dependencies=[Depends(require_api_key)])
-async def store_usage(request: Request):
-    """Store OAuth usage data pushed by the client."""
-
-    body = await request.json()
+def _store_usage_sync(body: dict) -> dict:
+    """Synchronous SQLite path for POST /api/usage (run in worker threadpool)."""
     usage = body.get("usage")
     if not isinstance(usage, dict):
         raise HTTPException(status_code=400, detail="Missing usage data")
@@ -1014,3 +1021,10 @@ async def store_usage(request: Request):
     trigger_eager_rebuild()
 
     return {"status": "ok", "updated_at": now}
+
+
+@router.post("/api/usage", dependencies=[Depends(require_api_key)])
+async def store_usage(request: Request):
+    """Store OAuth usage data pushed by the client."""
+    body = await request.json()
+    return await asyncio.to_thread(_store_usage_sync, body)

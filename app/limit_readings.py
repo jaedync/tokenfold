@@ -9,6 +9,7 @@ DERIVED ON READ, never persisted: the heuristic stays tunable without a
 re-migration, and the source rows remain the truth.
 """
 
+from bisect import bisect_left, bisect_right, insort
 import re
 import time
 from datetime import datetime
@@ -23,7 +24,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 # byte-identical to _iso_to_epoch — consolidated onto the one copy).
 from .limit_windows import _iso_to_epoch, _scrub_to_minute_or_none
 from .auth import require_dashboard_auth
-from .db import get_conn, write_txn
+from .db import get_conn, read_conn, write_txn
 from .usage_buckets import normalize_usage_buckets
 from .quota_history import active_history_source, history_source_filter
 from .claude_usage import MANAGED_SOURCE
@@ -223,6 +224,16 @@ def detect_resets(rows):
     return events
 
 
+def _near_sorted(sorted_epochs: list[float], target: float, tol: float) -> bool:
+    """True when any epoch in sorted_epochs lies within tol of target."""
+    idx = bisect_left(sorted_epochs, target)
+    if idx < len(sorted_epochs) and sorted_epochs[idx] - target <= tol:
+        return True
+    if idx > 0 and target - sorted_epochs[idx - 1] <= tol:
+        return True
+    return False
+
+
 def persistent_resets(rows):
     """detect_resets minus one-poll flukes, for COST-BEARING consumers.
 
@@ -244,10 +255,13 @@ def persistent_resets(rows):
     spend (M1).
     """
     events = detect_resets(rows)
+    if not events:
+        return []
+    epochs = [r["fetched_epoch"] for r in rows]
     kept = []
     for e in events:
-        nxt = next((r for r in rows
-                    if r["fetched_epoch"] > e["at_epoch"]), None)
+        idx = bisect_right(epochs, e["at_epoch"])
+        nxt = rows[idx] if idx < len(rows) else None
         if (nxt is not None and nxt["utilization"] is not None
                 and nxt["utilization"]
                 >= e["utilization_before"] * RESET_RECOVERY_FRACTION):
@@ -256,7 +270,8 @@ def persistent_resets(rows):
     return kept
 
 
-def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None, source=None):
+def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None,
+                        source=None, own_rows=None):
     """persistent_resets for one bucket, PLUS account-level resets
     corroborated by sibling buckets.
 
@@ -295,7 +310,8 @@ def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None, source=N
             + cutoff + f" AND {predicate} ORDER BY fetched_epoch ASC",
             (b, since_epoch) + cutoff_args + source_args).fetchall()
 
-    own_rows = _rows(bucket)
+    if own_rows is None:
+        own_rows = _rows(bucket)
     events = persistent_resets(own_rows)
     siblings = [r[0] for r in conn.execute(
         "SELECT DISTINCT bucket FROM limit_readings "
@@ -307,31 +323,36 @@ def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None, source=N
             before = e["resets_at_epoch_before"]
             if before is not None and before > e["at_epoch"]:
                 candidates.append((e["at_epoch"], sib))
+    if not candidates or len(own_rows) < 2:
+        events.sort(key=lambda e: e["at_epoch"])
+        return events
+
+    own_epochs = [r["fetched_epoch"] for r in own_rows]
+    event_epochs = sorted(e["at_epoch"] for e in events)
     for at, sib in sorted(candidates):
-        if any(abs(e["at_epoch"] - at) <= RESET_JUMP_S for e in events):
+        if _near_sorted(event_epochs, at, RESET_JUMP_S):
             continue
-        prev = None
-        for cur in own_rows:
-            if (prev is not None
-                    and prev["fetched_epoch"] < at <= cur["fetched_epoch"]):
-                prev_re = prev["resets_at_epoch"]
-                if (prev_re is not None and prev_re > cur["fetched_epoch"]
-                        and cur["utilization"] is not None
-                        and prev["utilization"] is not None
-                        and cur["utilization"] < prev["utilization"]):
-                    events.append({
-                        "bucket": bucket,
-                        "at_epoch": cur["fetched_epoch"],
-                        "utilization_before": prev["utilization"],
-                        "utilization_after": cur["utilization"],
-                        "resets_at_epoch_before":
-                            _floor_to_minute_or_none(prev_re),
-                        "resets_at_epoch_after": _floor_to_minute_or_none(
-                            cur["resets_at_epoch"]),
-                        "corroborated_by": sib,
-                    })
-                break
-            prev = cur
+        idx = bisect_left(own_epochs, at)
+        if 0 < idx < len(own_rows):
+            prev = own_rows[idx - 1]
+            cur = own_rows[idx]
+            prev_re = prev["resets_at_epoch"]
+            if (prev_re is not None and prev_re > cur["fetched_epoch"]
+                    and cur["utilization"] is not None
+                    and prev["utilization"] is not None
+                    and cur["utilization"] < prev["utilization"]):
+                events.append({
+                    "bucket": bucket,
+                    "at_epoch": cur["fetched_epoch"],
+                    "utilization_before": prev["utilization"],
+                    "utilization_after": cur["utilization"],
+                    "resets_at_epoch_before":
+                        _floor_to_minute_or_none(prev_re),
+                    "resets_at_epoch_after": _floor_to_minute_or_none(
+                        cur["resets_at_epoch"]),
+                    "corroborated_by": sib,
+                })
+                insort(event_epochs, cur["fetched_epoch"])
     events.sort(key=lambda e: e["at_epoch"])
     return events
 
@@ -350,9 +371,9 @@ def prune_limit_readings(conn, now_epoch=None):
 
 @router.get("/api/limit-history",
             dependencies=[Depends(require_dashboard_auth)])
-async def limit_history(bucket: str = Query(...),
-                        hours: int = Query(default=HOURS_DEFAULT),
-                        scope: Optional[str] = Query(default=None)):
+def limit_history(bucket: str = Query(...),
+                  hours: int = Query(default=HOURS_DEFAULT),
+                  scope: Optional[str] = Query(default=None)):
     """Utilization history + derived reset events for one bucket.
 
     Personal-Max data only: enterprise scope or an enterprise-locked
@@ -378,17 +399,19 @@ async def limit_history(bucket: str = Query(...),
         raise HTTPException(status_code=400, detail="invalid bucket")
     hours = max(1, min(HOURS_MAX, hours))  # clamp, never error
 
-    conn = get_conn()
     now = time.time()
     since = now - hours * 3600
-    source = active_history_source(conn)
-    predicate, params = history_source_filter(source)
-    rows = conn.execute(
-        "SELECT bucket, fetched_epoch, utilization, resets_at, "
-        "resets_at_epoch FROM limit_readings "
-        "WHERE bucket=? AND fetched_epoch>=? AND fetched_epoch<=? "
-        f"AND {predicate} ORDER BY fetched_epoch ASC",
-        (bucket, since, now) + params).fetchall()
+    with read_conn(snapshot=True) as conn:
+        source = active_history_source(conn)
+        predicate, params = history_source_filter(source)
+        rows = conn.execute(
+            "SELECT bucket, fetched_epoch, utilization, resets_at, "
+            "resets_at_epoch FROM limit_readings "
+            "WHERE bucket=? AND fetched_epoch>=? AND fetched_epoch<=? "
+            f"AND {predicate} ORDER BY fetched_epoch ASC",
+            (bucket, since, now) + params).fetchall()
+        resets = floor_reset_events(_resets_with_corroboration(
+            conn, bucket, since, rows, until_epoch=now, source=source))
     return {
         "bucket": bucket,
         "readings": [
@@ -406,8 +429,7 @@ async def limit_history(bucket: str = Query(...),
         # sibling events are merged in (skipping any within RESET_JUMP_S of
         # a raw event — same real-world reset) so the chart's markers agree
         # with the dollar-window anchors in /api/rate-limits.
-        "resets": floor_reset_events(_resets_with_corroboration(
-            conn, bucket, since, rows, until_epoch=now, source=source)),
+        "resets": resets,
     }
 
 
@@ -416,11 +438,12 @@ def _resets_with_corroboration(conn, bucket, since, rows, *, until_epoch=None, s
     corroborated-only events (borrowed from sibling buckets) that no raw
     event already covers. Sorted by at_epoch, full precision."""
     raw = detect_resets(rows)
+    raw_epochs = sorted(r["at_epoch"] for r in raw)
     extras = [
         e for e in corroborated_resets(conn, bucket, since,
-                                       until_epoch=until_epoch, source=source)
+                                       until_epoch=until_epoch, source=source,
+                                       own_rows=rows)
         if e.get("corroborated_by")
-        and not any(abs(e["at_epoch"] - r["at_epoch"]) <= RESET_JUMP_S
-                    for r in raw)
+        and not _near_sorted(raw_epochs, e["at_epoch"], RESET_JUMP_S)
     ]
     return sorted(raw + extras, key=lambda e: e["at_epoch"])

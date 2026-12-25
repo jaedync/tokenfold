@@ -174,7 +174,8 @@ CREATE INDEX IF NOT EXISTS idx_events_model ON events(model) WHERE model IS NOT 
 -- idx_events_source(source_machine), a prefix of it (_migrate drops that).
 CREATE INDEX IF NOT EXISTS idx_events_source_ts ON events(source_machine, ts_epoch);
 CREATE INDEX IF NOT EXISTS idx_events_project ON events(project_dir);
-CREATE INDEX IF NOT EXISTS idx_events_human ON events(is_human_prompt) WHERE is_human_prompt = 1;
+CREATE INDEX IF NOT EXISTS idx_events_human_ts ON events(ts_epoch, session_id)
+    WHERE is_human_prompt = 1;
 CREATE INDEX IF NOT EXISTS idx_events_session_ts ON events(session_id, ts_epoch);
 CREATE INDEX IF NOT EXISTS idx_events_billable_ts ON events(ts_epoch)
     WHERE type='assistant' AND request_id IS NOT NULL;
@@ -199,6 +200,7 @@ CREATE TABLE IF NOT EXISTS tool_uses (
 CREATE INDEX IF NOT EXISTS idx_tool_uses_name ON tool_uses(name);
 CREATE INDEX IF NOT EXISTS idx_tool_uses_day ON tool_uses(day);
 CREATE INDEX IF NOT EXISTS idx_tool_uses_session ON tool_uses(session_id);
+CREATE INDEX IF NOT EXISTS idx_tool_uses_ts ON tool_uses(ts_epoch, session_id);
 
 CREATE TABLE IF NOT EXISTS sync_cursors (
     machine         TEXT NOT NULL,
@@ -349,6 +351,12 @@ _POST_MIGRATION_INDEXES = (
     # grouped by served model, so the index stays small.
     "CREATE INDEX IF NOT EXISTS idx_events_served "
     "ON events(day, model, served_model) WHERE sig_header IS NOT NULL",
+    # Covering index for served_model_chips: avoids table lookups and temp
+    # B-tree GROUP BY across signature-bearing rows.
+    "CREATE INDEX IF NOT EXISTS idx_events_served_chips "
+    "ON events(day, model, served_model, sig_version, ts_epoch, "
+    "plan, account_email, org_type, org_uuid) "
+    "WHERE sig_header IS NOT NULL AND model IS NOT NULL",
     # Exact Anthropic message IDs make Meridian/Pi cross-source deduplication
     # deterministic and keep the correlated canonical-row lookup indexed.
     "CREATE INDEX IF NOT EXISTS idx_events_pi_anthropic_message "
@@ -399,9 +407,14 @@ def queued_rollup_days(conn) -> set[str]:
 
 def queue_rollup_days(conn, days) -> None:
     """Add days to the durable re-roll list (caller owns the transaction)."""
-    if days:
-        conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
-                     (ROLLUP_DAYS_KEY, json.dumps(sorted(queued_rollup_days(conn) | set(days)))))
+    if not days:
+        return
+    existing = queued_rollup_days(conn)
+    updated = existing | set(days)
+    if updated == existing:
+        return
+    conn.execute('INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)',
+                 (ROLLUP_DAYS_KEY, json.dumps(sorted(updated))))
 
 
 def _migrate(conn) -> None:
@@ -415,6 +428,8 @@ def _migrate(conn) -> None:
         conn.execute(ddl)
     # A prefix of idx_events_source_ts (SCHEMA): it only cost writes.
     conn.execute("DROP INDEX IF EXISTS idx_events_source")
+    # Superseded by idx_events_human_ts(ts_epoch, session_id) WHERE is_human_prompt=1.
+    conn.execute("DROP INDEX IF EXISTS idx_events_human")
     if _ACTIVITY_INDEX_COLUMNS <= {r[1] for r in conn.execute("PRAGMA table_info(events)")}:
         conn.execute(_ACTIVITY_INDEX_DDL)
 
@@ -650,7 +665,9 @@ def checkpoint_wal() -> None:
     the passive autocheckpoint can't keep up or a reader pins the read mark.
     """
     with WRITE_LOCK:
-        get_conn().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        if _conn is None or _shutdown.is_set():
+            return
+        _conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
 
 
 def close_conn():

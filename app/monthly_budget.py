@@ -26,7 +26,7 @@ from . import db
 from .auth import require_dashboard_auth
 from .bg_cache import BackgroundCache
 from .cost_windows import compute_window_cost
-from .db import get_conn, write_txn
+from .db import get_conn, read_conn, write_txn
 from .models import EnterpriseBudgetRequest
 
 router = APIRouter()
@@ -273,14 +273,14 @@ def _require_writable():
 
 @router.get("/api/enterprise-budget",
             dependencies=[Depends(require_dashboard_auth)])
-async def get_enterprise_budget():
-    conn = get_conn()
-    return {"budget_usd": get_budget(conn)}
+def get_enterprise_budget():
+    with read_conn() as conn:
+        return {"budget_usd": get_budget(conn)}
 
 
 @router.post("/api/enterprise-budget",
              dependencies=[Depends(require_dashboard_auth)])
-async def post_enterprise_budget(req: EnterpriseBudgetRequest):
+def post_enterprise_budget(req: EnterpriseBudgetRequest):
     _require_writable()
     conn = get_conn()
     try:

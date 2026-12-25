@@ -57,6 +57,8 @@ MAX_ATTEMPTS = 3
 
 _lock = threading.Lock()
 _pending: set[str] = set()
+_durable: set[str] = set()
+_durable_gen: int = -1
 _failures: dict[str, int] = {}
 _thread: threading.Thread | None = None
 _last_started: float | None = None
@@ -101,11 +103,21 @@ def request(days) -> None:
         return
     # Pending first, then durable: _unqueue reads _pending inside its write
     # transaction, so it either sees these days or runs before this write.
+    global _durable_gen
     with _lock:
         _pending.update(days)
+        gen = db.generation()
+        if _durable_gen != gen:
+            _durable.clear()
+            _durable_gen = gen
+        already_durable = days <= _durable
     try:
-        with db.write_txn() as conn:
-            db.queue_rollup_days(conn, days)
+        if not already_durable:
+            with db.write_txn() as conn:
+                db.queue_rollup_days(conn, days)
+            with _lock:
+                if _durable_gen == db.generation():
+                    _durable.update(days)
     finally:
         _ensure_worker()  # also when the durable write failed
 
@@ -183,6 +195,7 @@ def _unqueue(days: list[str]) -> None:
                 return  # shutdown: the startup re-roll covers them
             with _lock:
                 done = set(days) - _pending
+                _durable.difference_update(done)
             queued = db.queued_rollup_days(conn)
             left = queued - done
             if left == queued:

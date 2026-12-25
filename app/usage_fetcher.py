@@ -131,7 +131,7 @@ async def _fetch_usage():
     _backoff_until = 0.0  # clear backoff on success
 
     from .claude_usage import store_snapshot
-    if store_snapshot(usage, time.time(), "server") is None:
+    if await asyncio.to_thread(store_snapshot, usage, time.time(), "server") is None:
         return  # managed source took ownership while the network call ran
 
     from .aggregator import invalidate_cache
@@ -171,7 +171,7 @@ async def _maintenance_loop():
 
     while True:
         # Retention housekeeping (self-limits to once per day)
-        _maybe_prune_limit_readings(time.time())
+        await asyncio.to_thread(_maybe_prune_limit_readings, time.time())
 
         try:
             await _fetch_usage()

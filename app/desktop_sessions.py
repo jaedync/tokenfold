@@ -110,7 +110,7 @@ def upsert_desktop_sessions(
 
 @router.post("/api/desktop-metadata", response_model=DesktopMetadataResponse,
              dependencies=[Depends(require_api_key)])
-async def ingest_desktop_metadata(req: DesktopMetadataRequest):
+def ingest_desktop_metadata(req: DesktopMetadataRequest):
 
     conn = get_conn()
     result = upsert_desktop_sessions(

@@ -16,6 +16,7 @@ and transitions, and the chip reports a state and a date instead of a share.
 
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
+import threading
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -42,6 +43,22 @@ def _data_version() -> int:
 # background build refreshes it (read_cache stale_s and version).
 _timeline_cache = ReadCache(stale_s=900, version=_data_version)
 TZ = ZoneInfo(TZ_NAME)
+
+# Closed historical days (day < today_str) for served_model_chips rarely change
+# (only on backfill or late historical ingest). Cache their grouped rows per
+# (db_path, db_generation, history_gen, pred, today_str) so 30s dashboard
+# rebuilds scan only today's slice on idx_events_served_chips.
+_closed_chips_lock = threading.Lock()
+_closed_chips_cache: dict[tuple, list[dict]] = {}
+_closed_chips_gen = 0
+
+
+def invalidate_closed_chips_cache() -> None:
+    """Drop cached closed-day served-model chip rows after historical sig writes."""
+    global _closed_chips_gen
+    with _closed_chips_lock:
+        _closed_chips_gen += 1
+        _closed_chips_cache.clear()
 
 DAYS_DEFAULT = 30
 DAYS_MAX = 400
@@ -225,8 +242,20 @@ def _note_state(bucket: dict, state: str, row) -> None:
         seen["versions"][row["sig_version"]] += row["blocks"]
 
 
+def _query_chip_rows(conn, pred: str, day_clause: str, params: tuple) -> list[dict]:
+    rows = conn.execute(
+        "SELECT day, model, served_model, sig_version, COUNT(*) AS blocks, "
+        "MIN(ts_epoch) AS first_ts, MAX(ts_epoch) AS last_ts FROM events "
+        "WHERE sig_header IS NOT NULL AND model IS NOT NULL "
+        f"{day_clause}AND {pred} "
+        "GROUP BY day, model, served_model, sig_version",
+        params,
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def served_model_chips(conn, pred: str, cutoff_date: str,
-                       today_str: str) -> dict:
+                       today_str: str, *, use_cache: bool = False) -> dict:
     """Per-mode chip data keyed by the dashboard's DISPLAY model name.
 
     {"all": {"Fable 5": {"text": "kettle-e2c95a10-v2 since Aug 17",
@@ -246,13 +275,22 @@ def served_model_chips(conn, pred: str, cutoff_date: str,
     # mode -> display name -> newest signed block, the "now" a chip compares to
     latest: dict = {m: {} for m in modes}
 
-    rows = conn.execute(
-        "SELECT day, model, served_model, sig_version, COUNT(*) AS blocks, "
-        "MIN(ts_epoch) AS first_ts, MAX(ts_epoch) AS last_ts FROM events "
-        "WHERE sig_header IS NOT NULL AND model IS NOT NULL "
-        f"AND {pred} "
-        "GROUP BY day, model, served_model, sig_version"
-    ).fetchall()
+    if use_cache:
+        with _closed_chips_lock:
+            gen = _closed_chips_gen
+            key = (db.DB_PATH, db.generation(), gen, pred, today_str)
+            closed_rows = _closed_chips_cache.get(key)
+        if closed_rows is None:
+            closed_rows = _query_chip_rows(conn, pred, "AND day < ? ", (today_str,))
+            with _closed_chips_lock:
+                if _closed_chips_gen == gen and len(_closed_chips_cache) > 16:
+                    _closed_chips_cache.clear()
+                if _closed_chips_gen == gen:
+                    _closed_chips_cache[key] = closed_rows
+        open_rows = _query_chip_rows(conn, pred, "AND day >= ? ", (today_str,))
+        rows = closed_rows + open_rows
+    else:
+        rows = _query_chip_rows(conn, pred, "", ())
 
     for r in rows:
         name = display_model(r["model"])
@@ -500,12 +538,13 @@ def _personal_predicate(scope: Optional[str]) -> str:
 
 @router.get("/api/served-models",
             dependencies=[Depends(require_dashboard_auth)])
-async def served_models(days: int = Query(default=DAYS_DEFAULT),
-                        scope: Optional[str] = Query(default=None)):
+def served_models(days: int = Query(default=DAYS_DEFAULT),
+                  scope: Optional[str] = Query(default=None)):
     """Grouped served-model capture for the last `days` local days."""
     pred = _personal_predicate(scope)
     days = max(1, min(DAYS_MAX, days))  # clamp, never error
-    rows = served_model_rows(get_conn(), pred, _since_day(days))
+    with read_conn() as conn:
+        rows = served_model_rows(conn, pred, _since_day(days))
     return {"days": days, "rows": rows}
 
 
