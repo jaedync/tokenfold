@@ -5402,6 +5402,9 @@ function initRateLimits(){
     // the pace-reactive palette; the over-expected overflow segment
     // below stays var(--red) either way.
     var color = opts.fillColor || barColor(pct, expectedPct);
+    // The server blanks the percent of an ended window or an old reading:
+    // unknown is a dash, not 0%.
+    var pctText = opts.unknown ? '\u2014' : Math.round(pct) + '%';
     var innerHtml = '';
 
     // Boundary ticks (tfWindowTicks output, via windowPace): a labeled
@@ -5502,7 +5505,7 @@ function initRateLimits(){
       + innerHtml
       + '</div>'
       + '<div class="rate-gauge-foot" data-key="foot">'
-      + '<span class="rate-gauge-pct" style="color:' + textColorFor(color) + '">' + Math.round(pct) + '%</span>'
+      + '<span class="rate-gauge-pct" style="color:' + textColorFor(color) + '">' + pctText + '</span>'
       + '<span class="rate-gauge-remaining">' + remainingHtml + '</span>'
       + '</div>'
       + noteHtml
@@ -6237,6 +6240,7 @@ function initRateLimits(){
 
     var wPct = oauth.weekly_pct || 0;
     var hPct = oauth.five_hour_pct || 0;
+    var wUnknown = oauth.weekly_pct === null, hUnknown = oauth.five_hour_pct === null;
     var weeklyState = windowState(oauth.weekly_resets_at, observation, Date.now());
     var fiveHourState = windowState(oauth.five_hour_resets_at, observation, Date.now());
     // Marker position, whole-window projection and boundary ticks for both
@@ -6338,7 +6342,7 @@ function initRateLimits(){
     // Only relevant on the F2 fallback path: window-anchored stats reset
     // WITH the window, so there is nothing to explain away when
     // limit_window is present.
-    if (!limitWindow && wPct < 1 && (weekCost > 0 || weekActiveMin > 0)) {
+    if (!limitWindow && !wUnknown && wPct < 1 && (weekCost > 0 || weekActiveMin > 0)) {
       weeklyNote = 'window just reset \u2014 the rolling-7d stats below carry over';
     }
 
@@ -6369,7 +6373,7 @@ function initRateLimits(){
 
     var gaugeHtml = '<div class="rate-limits-grid" data-key="main" style="border-top:var(--border);margin-top:0">';
     gaugeHtml += buildGauge('Weekly Limit', wPct, resetLabelFor(oauth.weekly_resets_at, weeklyState), wExpected, {
-      key: 'weekly', state: weeklyState, observedAgo: observedAgo,
+      key: 'weekly', state: weeklyState, unknown: wUnknown, observedAgo: observedAgo,
       ticks: weeklyPace.ticks,
       pace: oauth.weekly_pace,
       stats: weeklyStats,
@@ -6379,7 +6383,7 @@ function initRateLimits(){
       chartBtn: true
     });
     gaugeHtml += buildGauge('5-Hour Window', hPct, resetLabelFor(oauth.five_hour_resets_at, fiveHourState), hExpected, {
-      key: 'five_hour', state: fiveHourState, observedAgo: observedAgo,
+      key: 'five_hour', state: fiveHourState, unknown: hUnknown, observedAgo: observedAgo,
       trendNote: fiveHourTrendNote,
       ticks: fiveHourPace.ticks,
       pace: oauth.five_hour_pace,
@@ -6442,7 +6446,7 @@ function initRateLimits(){
       }
       modelRowsHtml += buildGauge(
         esc(sb.label) + ' · 7-Day', sbPct, resetLabelFor(sb.resets_at, sbState), sbState === 'current' ? sbPace.expected : null, {
-          key: sb.key, state: sbState, observedAgo: observedAgo,
+          key: sb.key, state: sbState, unknown: sb.pct === null, observedAgo: observedAgo,
           fillColor: sbColor,
           pace: sb.pace,
           ticks: sbPace.ticks,

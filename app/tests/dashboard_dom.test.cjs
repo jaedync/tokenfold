@@ -41,16 +41,19 @@ function world(now) {
     weekCost: 171.4, weekActive: 54240, hourly: [{h: 100, c: 40}, {h: 150, c: 60}],
     monthlyBudget: null, extraUsage: null, snapshotStatus: 200, limitsStatus: 200, fullOverride: null,
   };
+  // The server blanks the percent of an ended window and of a reading older
+  // than 24 h (app/quota_freshness.py quota_window_state).
+  const served = (pct, reset) => (reset <= w.now || w.now - w.claudeAt > DAY ? null : pct);
   w.oauth = enriched => {
     const oauth = {
-      weekly_pct: w.claude.weekly, weekly_resets_at: iso(w.weeklyReset),
-      five_hour_pct: w.claude.five, five_hour_resets_at: iso(w.fiveReset),
+      weekly_pct: served(w.claude.weekly, w.weeklyReset), weekly_resets_at: iso(w.weeklyReset),
+      five_hour_pct: served(w.claude.five, w.fiveReset), five_hour_resets_at: iso(w.fiveReset),
       weekly_pace: mockPace(w.claude.weekly, w.weeklyReset, 7 * DAY, w.now),
       five_hour_pace: mockPace(w.claude.five, w.fiveReset, 5 * HOUR, w.now),
       buckets: [
-        {key: 'five_hour', label: '5-Hour', pct: w.claude.five, resets_at: iso(w.fiveReset)},
-        {key: 'seven_day', label: '7-Day', pct: w.claude.weekly, resets_at: iso(w.weeklyReset)},
-        {key: 'scoped:fable', label: 'Fable', pct: w.claude.fable, resets_at: iso(w.fableReset),
+        {key: 'five_hour', label: '5-Hour', pct: served(w.claude.five, w.fiveReset), resets_at: iso(w.fiveReset)},
+        {key: 'seven_day', label: '7-Day', pct: served(w.claude.weekly, w.weeklyReset), resets_at: iso(w.weeklyReset)},
+        {key: 'scoped:fable', label: 'Fable', pct: served(w.claude.fable, w.fableReset), resets_at: iso(w.fableReset),
           pace: mockPace(w.claude.fable, w.fableReset, 7 * DAY, w.now)},
       ],
       extra_usage: w.extraUsage, updated_at: iso(w.claudeAt), updated_at_epoch: w.claudeAt,
@@ -347,6 +350,9 @@ async function personalScenarios(browser, viewport) {
       assert.equal(stale.claude.windowStates[0], 'stale');
       assert.equal(stale.claude.windowStates[1], 'expired');
       assert.match(stale.claude.remaining[1], /window ended/);
+      // A blank percent is unknown: never a reading of 0%, never "just reset".
+      assert.deepEqual(stale.claude.pcts, ['—', '—', '—']);
+      assert.doesNotMatch(stale.claude.text, /window just reset/);
       assert.doesNotMatch(stale.claude.remaining[0], /^\d+% remaining$/);
       assert.doesNotMatch(stale.claude.text, /est\. window budget|budget left|Projected by reset|at reset|above pace|below pace|under pace|over pace/i);
       assert(stale.claude.labels.some(l => /rolling 7d/.test(l)), 'measured rolling spend retained: ' + stale.claude.labels.join('|'));
