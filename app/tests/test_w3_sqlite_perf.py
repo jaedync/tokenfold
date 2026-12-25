@@ -150,6 +150,29 @@ class B12IndexAndHourlyTest(TempDBTestCase):
         self.assertEqual(len(desktop_queries), 1)
         self.assertIn("cli_session_id IN", desktop_queries[0])
 
+    def test_recent_session_labels_do_not_depend_on_the_limit(self):
+        """A name that collides with a session outside the shown list keeps its
+        project parent and provider, as in the other panels."""
+        now = datetime.now(TZ)
+        rows = (("s-old", "-Users-me-work-app", "openai", 600),
+                ("s-new", "-Users-me-dev-app", "openai-codex", 60))
+        with db.write_txn() as conn:
+            for sid, project, provider, age in rows:
+                conn.execute(
+                    "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,request_id,"
+                    "source_machine,project_dir,model,is_sidechain,input_tokens,output_tokens,"
+                    "cache_creation_tokens,cache_read_tokens,account_email,plan,"
+                    "source_client,provider) VALUES(?,'assistant',?,?,?,?,?,'m-home',?,"
+                    "'gpt-6.3-astra',0,100,100,0,0,'me@gmail.com','max','pi-agent',?)",
+                    (sid, now.isoformat(), now.timestamp() - age, now.strftime("%Y-%m-%d"),
+                     sid, sid, project, provider))
+        with db.read_conn() as rconn:
+            full = agg._build_recent_sessions(rconn, cfg.PERSONAL_PRED)
+            short = agg._build_recent_sessions(rconn, cfg.PERSONAL_PRED, limit=1)
+        self.assertEqual(len(full), 2)
+        self.assertNotEqual(full[0]["project"], full[1]["project"])
+        self.assertEqual(short, full[:1])
+
 
 class B13ResetsAndEventLoopTest(TempDBTestCase):
     def test_persistent_resets_matches_reference_under_fuzz(self):
@@ -340,35 +363,72 @@ class B14RollupAndSweepTest(TempDBTestCase):
                     rq._durable.clear()
                     rq._last_started = None
 
-    def test_background_full_sweep_streams_day_by_day_and_honors_shutdown(self):
+    ROLLUP_COLS = ("day, account_email, cost, sessions, tool_calls, input_tokens, "
+                   "output_tokens, subagent_s, agent_runs, model_json, tool_json")
+
+    def _rollup(self):
+        return [tuple(r) for r in self.conn.execute(
+            f"SELECT {self.ROLLUP_COLS} FROM daily_summary ORDER BY day, account_email")]
+
+    def _insert_midnight_crossers(self):
+        """One request, one subagent gap and one tool row that cross midnight."""
+        midnight = datetime(2026, 12, 21, tzinfo=TZ).timestamp()
+        rows = (("u1", "2026-12-20", midnight - 30, "r1", None),
+                ("u2", "2026-12-21", midnight + 30, "r1", None),
+                ("u3", "2026-12-20", midnight - 40, "r3", "agent-1"),
+                ("u4", "2026-12-21", midnight + 40, "r4", "agent-1"))
         with db.write_txn() as conn:
-            for d in ("2026-12-20", "2026-12-21", "2026-12-22"):
+            for uid, day, ts, req, agent in rows:
                 conn.execute(
                     "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,request_id,"
-                    "source_machine,project_dir,model,is_sidechain,input_tokens,output_tokens,"
-                    "cache_creation_tokens,cache_read_tokens,account_email,plan,source_client) "
-                    "VALUES(?,'assistant',?,1781000000.0,?,'s1',?,'m1','proj','claude-opus-4-8',"
-                    "0,1000,1000,0,0,'me@gmail.com','max','claude-code')",
-                    (f"u-{d}", f"{d}T12:00:00Z", d, f"r-{d}"),
-                )
+                    "source_machine,project_dir,model,is_sidechain,agent_id,input_tokens,"
+                    "output_tokens,cache_creation_tokens,cache_read_tokens,account_email,plan,"
+                    "source_client) VALUES(?,'assistant',?,?,?,'s1',?,'m1','proj',"
+                    "'claude-opus-4-8',?,?,1000,1000,0,0,'me@gmail.com','max','claude-code')",
+                    (uid, f"{day}T00:00:00Z", ts, day, req, int(agent is not None), agent))
+            conn.execute(
+                "INSERT INTO events(uuid,type,timestamp,ts_epoch,day,session_id,source_machine,"
+                "project_dir,is_human_prompt,is_sidechain,account_email,plan,source_client) "
+                "VALUES('u5','user','2026-12-22T12:00:00Z',?,'2026-12-22','s2','m1','proj',1,0,"
+                "'me@gmail.com','max','claude-code')", (midnight + 130000,))
+            conn.execute(
+                "INSERT INTO tool_uses(tool_use_id,event_uuid,session_id,source_machine,name,"
+                "timestamp,ts_epoch,day,source_client) VALUES('t1','u2','s1','m1','Read',"
+                "'2026-12-22T00:00:00Z',?,'2026-12-22','claude-code')", (midnight + 86400,))
 
-        batches = []
-        orig_summarize = summarizer._summarize
+    def test_background_sweeps_match_the_foreground_sweep_across_midnight(self):
+        """A sweep must see its days together: day by day, a request that
+        crosses midnight bills on both days (review 2026-12-25: $77.61 and
+        2,914 tool calls on the production copy)."""
+        self._insert_midnight_crossers()
+        for days in (None, ["2026-12-20", "2026-12-21", "2026-12-22"]):
+            with self.subTest(days=days):
+                summarizer.summarize_days(days)
+                want = self._rollup()
+                self.assertEqual(sum(r[5] for r in want), 3000)  # r1 once, r3, r4
+                self.assertEqual(sum(r[4] for r in want), 1)
+                summarizer.summarize_days(days, background=True)
+                self.assertEqual(self._rollup(), want)
 
-        def spy(conn, days, txn):
-            batches.append(list(days))
-            orig_summarize(conn, days, txn)
-            if len(batches) == 1:
-                db.begin_shutdown()
+    def test_background_sweep_writes_nothing_after_the_shutdown_started(self):
+        self._insert_midnight_crossers()
+        summarizer.summarize_days(None)
+        with db.write_txn() as conn:
+            conn.execute("UPDATE daily_summary SET cost=-1")
+        want = self._rollup()
+        accumulate = summarizer._accumulate
+
+        def stop_during_the_reads(*args):
+            db.begin_shutdown()
+            return accumulate(*args)
 
         try:
-            with patch.object(summarizer, "_summarize", spy):
-                summarizer.summarize_days(None, background=True)
+            with patch.object(summarizer, "_accumulate", stop_during_the_reads):
+                with self.assertRaises(db.DatabaseClosed):
+                    summarizer.summarize_days(None, background=True)
         finally:
             db._shutdown.clear()
-
-        # Must stream 1 day at a time and stop cleanly after shutdown is signaled
-        self.assertEqual(batches, [["2026-12-20"]])
+        self.assertEqual(self._rollup(), want)
 
     def test_sweep_timers_pruned(self):
         agg.stop_sweeps(1.0)

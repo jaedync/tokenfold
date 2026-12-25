@@ -445,20 +445,12 @@ def summarize_days(days: list[str] | None = None, *, background: bool = False):
     # Background threads read on their own connection and write through
     # background_write: close_conn() under a running statement on the shared
     # connection crashes the process (review 2026-11-13, exit 139).
-    # Stream day-by-day so full sweeps bound peak memory to one day and stop
-    # cleanly between days if shutdown starts.
-    if days is None:
-        with read_conn() as conn:
-            target_days = [r["day"] for r in conn.execute(
-                "SELECT DISTINCT day FROM events ORDER BY day"
-            )]
-    else:
-        target_days = list(days)
-    for day in target_days:
-        if shutting_down():
-            return
-        with read_conn() as conn:
-            _summarize(conn, [day], _background_txn)
+    # The days go in one pass, not day by day: a request that crosses midnight
+    # is deduplicated only when both of its days are read together.
+    if shutting_down():
+        return
+    with read_conn() as conn:
+        _summarize(conn, days, _background_txn)
 
 
 @contextmanager

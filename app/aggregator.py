@@ -653,11 +653,12 @@ def _build_recent_sessions(conn, pred, limit=25, enterprise=False):
         f"WHERE cli_session_id IN ({id_placeholders}) "
         f"AND title IS NOT NULL AND title != ''", top_ids)})
 
+    # Labels from every recent session: a collision outside the list still counts.
     project_names = _make_display_names(
-        sorted({st["project_dir"] for st in top_sessions if st["project_dir"]}))
+        sorted({st["project_dir"] for st in sessions.values() if st["project_dir"]}))
 
     session_identities = {
-        identity for session in top_sessions
+        identity for session in sessions.values()
         for identity in session["_model_cost"]
     }
     display_names = _conditional_model_names(session_identities)
@@ -1844,7 +1845,7 @@ def _run_full_sweep():
     try:
         from .db import shutting_down
         from .summarizer import summarize_days
-        summarize_days(None, background=True)  # all days, streamed day-by-day on read_conn
+        summarize_days(None, background=True)  # all days, on read_conn
         if not shutting_down():
             _last_full_sweep = _time.time()
             trigger_eager_rebuild()
