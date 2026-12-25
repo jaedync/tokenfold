@@ -196,6 +196,8 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
         )
         q1_params = acct_params + days + acct_params
 
+    # Read row by row: a full sweep has over a million requests, and holding
+    # them all took the process from 0.9 GB to 2 GB on the production copy.
     requests = tcur.execute(
         f"SELECT COALESCE(account_email,'unknown') AS acct, "
         f"request_id, COALESCE(project_dir,'unknown') as project_dir, "
@@ -213,7 +215,7 @@ def _accumulate_batch_inner(conn, tcur, days: list[str], placeholders: str, *,
         f"WHERE {q1_where} "
         f"GROUP BY acct, request_id, provider, source_client",
         q1_params,
-    ).fetchall()
+    )
 
     q8_requests: list[tuple] = []
     for r in requests:
