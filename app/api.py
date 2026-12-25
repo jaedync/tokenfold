@@ -21,7 +21,8 @@ from .cost_windows import (compute_window_cost, compute_window_cost_by_model,
 from .db import read_conn
 from .event_dedupe import counts_as_activity
 from .usage_buckets import normalize_usage_buckets
-from .quota_freshness import quota_window_state, quota_window_valid
+from .quota_freshness import (fresh_observation, quota_window_state,
+                              quota_window_valid)
 # Imported by name (not module-qualified) so tests can patch
 # app.api._bucket_window_start for this route alone.
 from .usage_pace import FIVE_HOUR_S, WEEK_S, tight_epoch, usage_pace
@@ -182,7 +183,9 @@ def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
         duration = FIVE_HOUR_S if b["key"] == "five_hour" else WEEK_S
         state = quota_window_state(observed, now, resets_epoch, duration)
         valid = state == "valid"
-        pct = b["utilization"] if state in ("valid", "stale") else None
+        # An idle 5-hour window has no reset: its fresh percent is still true.
+        idle = resets_epoch is None and fresh_observation(observed, now)
+        pct = b["utilization"] if state in ("valid", "stale") or idle else None
         pace = (_bucket_pace(b["key"], pct, resets_at, now,
                              conn, observed, source, start_cache=start_cache)
                 if valid else None)

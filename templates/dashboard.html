@@ -5491,6 +5491,7 @@ function initRateLimits(){
     var remainingHtml = state === 'expired' ? 'window ended · not current'
       : state === 'stale' ? 'as of ' + (opts.observedAgo || 'last observation') + ' · not current'
       : state === 'invalid' || state === 'unverified' ? 'observation time unverified · not current'
+      : opts.unknown ? 'no current reading'
       : Math.max(0, 100 - Math.round(pct)) + '% remaining';
 
     return '<div class="rate-gauge" data-window-state="' + state + '"'

@@ -162,7 +162,8 @@ class TF06OAuthQuotaStateMachineTest(TempDBTestCase):
         self.assertNotIn("five_hour_window", rl)
         self.assertIn("limit_window", rl)
 
-        # When observation exceeds MAX_OBSERVATION_AGE_S, weekly_pct is also suppressed.
+        # An old reading of a window that is still open is stale, not expired: it
+        # keeps its last percent (shown grey with its age) and gets no forecast.
         old_obs = self.now - 25 * 3600
         stored["observed_at_epoch"] = old_obs
         stored["updated_at"] = _iso(old_obs)
@@ -175,11 +176,42 @@ class TF06OAuthQuotaStateMachineTest(TempDBTestCase):
             rl_old = self.client().get("/api/rate-limits?scope=personal").json()["weekly_budget"]["oauth"]
             sn_old = self.client().get("/api/rate-limit-snapshots?scope=personal").json()["weekly_budget"]["oauth"]
         for body in (rl_old, sn_old):
-            self.assertIsNone(body["weekly_pct"])
+            self.assertEqual(body["weekly_pct"], 33)
             self.assertFalse(body["weekly_window_valid"])
-            self.assertEqual(body["weekly_window_state"], "expired")
+            self.assertEqual(body["weekly_window_state"], "stale")
             self.assertIsNone(body["weekly_pace"])
+            self.assertIsNone(body["five_hour_pct"])
         self.assertNotIn("limit_window", rl_old)
+
+    def test_a_day_old_reading_alone_keeps_the_hero(self):
+        """During a collector outage the last reading stays the main window."""
+        from app.api import _oauth_snapshot
+        from app.runway_rules import binding
+        from app.runway_windows import claude_windows
+
+        observed = self.now - 30 * 3600
+        oauth, _ = _oauth_snapshot(
+            {"seven_day": {"utilization": 87.0, "resets_at": _iso(self.now + 86400)}},
+            _iso(observed), "meridian-oauth", observed, now=self.now, conn=self.conn)
+        windows = claude_windows(oauth, self.now)
+        self.assertTrue(windows[0]["stale"])
+        self.assertEqual(windows[0]["pct"], 87.0)
+        self.assertEqual(binding(windows, self.now), "claude:seven_day")
+
+    def test_idle_five_hour_window_without_a_reset_keeps_its_percent(self):
+        """Legacy sources report an idle 5-hour window as 0% with no reset."""
+        from app.api import _oauth_snapshot
+
+        usage = {"five_hour": {"utilization": 0.0, "resets_at": None},
+                 "seven_day": {"utilization": 20.0, "resets_at": _iso(self.now + 86400)}}
+        for age, pct in ((60, 0.0), (2 * 3600, None)):
+            with self.subTest(age=age):
+                observed = self.now - age
+                oauth, _ = _oauth_snapshot(usage, _iso(observed), "client", observed,
+                                           now=self.now, conn=self.conn)
+                self.assertEqual(oauth["five_hour_pct"], pct)
+                self.assertFalse(oauth["five_hour_window_valid"])
+                self.assertIsNone(oauth["five_hour_pace"])
 
     def test_minute_scrub_and_invalid_window_align_between_snapshot_and_runway(self):
         """Review Medium #4: minute-scrubbed reset and invalid observations align across surfaces."""
@@ -468,6 +500,35 @@ class TF09EnterpriseMeterStateMachineTest(TempDBTestCase):
         self.assertEqual(hist.source, "meter")
         self.assertEqual(hist.meter["used_usd"], 45.0)
 
+    def test_out_of_order_readings_before_the_reset_are_not_a_rollover(self):
+        """Two machines report $900.50 and $900.40 out of order just after UTC
+        midnight, before the reset. That is not a new cycle that bills $900."""
+        from app.extra_usage import build_meter_payload, record_meter_reading
+        from app.meter_gap import _billed
+        from app.month_trajectory import month_points
+
+        start = self._epoch("2026-12-01T00:00:00")
+        readings = [(-300, 900.0), (300, 900.5), (900, 900.4), (3600, 2.0)]
+        self.assertAlmostEqual(_billed([(start + t, usd) for t, usd in readings]), 2.4)
+        # The same two readings on both sides of midnight.
+        self.assertAlmostEqual(
+            _billed([(start - 60, 900.5), (start + 60, 900.4), (start + 3600, 2.0)]), 1.9)
+
+        for offset, usd, source in ((-300, 900.45, None), (300, 900.5, None),
+                                    (900, 900.4, None), (3600, 2.0, "meter")):
+            record_meter_reading(
+                self.conn, "vm-a",
+                {"used_credits": usd * 100, "monthly_limit": 300000.0}, start + offset)
+            if offset < 0:
+                continue
+            now = start + offset + 30
+            payload = build_meter_payload(self.conn, "enterprise", now=now)
+            points = month_points(self.conn, start, "2026-12", 3000.0, now)
+            with self.subTest(offset=offset):
+                self.assertEqual(payload["fresh"], source == "meter")
+                self.assertEqual(len(points), 1 if source else 0)
+        self.assertEqual(payload["used_usd"], 2.0)
+
     def test_low_spend_rollover_with_midnight_heartbeat_stays_positive(self):
         """Review Medium #6: low-spend rollover after a midnight heartbeat never bills negative."""
         from app.extra_usage import record_meter_reading
@@ -565,6 +626,22 @@ class TF13RollupQueueStateMachineTest(TempDBTestCase):
         self.assertEqual(r2.status_code, 200, r2.text)
         self.assertEqual(r2.json()["accepted"], 1)
         self.assertIn("2026-06-10", db.queued_rollup_days(self.conn))
+
+    def test_days_kept_by_the_ingest_fallback_roll_without_a_restart(self):
+        """One failed durable write (a locked database) must not leave an old
+        day wrong until the next restart."""
+        import app.db as db
+        import app.rollup_queue as rq
+        from app.ingest import _persist_rollup_days_best_effort
+
+        rolled = []
+        with patch.object(rq, "ROLLUP_MIN_INTERVAL_S", 0.01), \
+                patch.object(rq, "_roll_day", side_effect=rolled.append), \
+                patch("app.aggregator.trigger_eager_rebuild"):
+            _persist_rollup_days_best_effort({"2026-03-01"})
+            rq.join(10)
+        self.assertEqual(rolled, ["2026-03-01"])
+        self.assertEqual(db.queued_rollup_days(self.conn), set())
 
     def test_db_generation_swap_resets_failures_pending_and_throttle(self):
         """Conflict 3: DB swap must clear stale _pending, _failures, and _last_started."""

@@ -29,8 +29,9 @@ def quota_window_state(observed, now, reset, duration):
 
     Returns one of:
       'valid'   current window with a fresh observation (<= QUOTA_STALE_AFTER_S)
-      'stale'   current window with an aged observation (<= MAX_OBSERVATION_AGE_S)
-      'expired' window already reset (reset <= now) or observation > MAX_OBSERVATION_AGE_S
+      'stale'   open window with an aged observation: the last percent is still
+                worth showing with its age, but supports no forecast
+      'expired' window already reset (reset <= now)
       'invalid' missing/non-finite timestamps, future observation, or outside window
     """
     has_reset = _finite_pos(reset)
@@ -42,8 +43,6 @@ def quota_window_state(observed, now, reset, duration):
     age = now - observed
     if age < 0:
         return "invalid"
-    if age > MAX_OBSERVATION_AGE_S:
-        return "expired"
     if not (has_reset and has_duration):
         return "invalid"
     start = reset - duration

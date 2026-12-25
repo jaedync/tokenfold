@@ -41,9 +41,9 @@ function world(now) {
     weekCost: 171.4, weekActive: 54240, hourly: [{h: 100, c: 40}, {h: 150, c: 60}],
     monthlyBudget: null, extraUsage: null, snapshotStatus: 200, limitsStatus: 200, fullOverride: null,
   };
-  // The server blanks the percent of an ended window and of a reading older
-  // than 24 h (app/quota_freshness.py quota_window_state).
-  const served = (pct, reset) => (reset <= w.now || w.now - w.claudeAt > DAY ? null : pct);
+  // The server blanks the percent of an ended window (app/quota_freshness.py
+  // quota_window_state).
+  const served = (pct, reset) => (reset <= w.now ? null : pct);
   w.oauth = enriched => {
     const oauth = {
       weekly_pct: served(w.claude.weekly, w.weeklyReset), weekly_resets_at: iso(w.weeklyReset),
@@ -350,9 +350,8 @@ async function personalScenarios(browser, viewport) {
       assert.equal(stale.claude.windowStates[0], 'stale');
       assert.equal(stale.claude.windowStates[1], 'expired');
       assert.match(stale.claude.remaining[1], /window ended/);
-      // A blank percent is unknown: never a reading of 0%, never "just reset".
-      assert.deepEqual(stale.claude.pcts, ['—', '—', '—']);
-      assert.doesNotMatch(stale.claude.text, /window just reset/);
+      // A blank percent is unknown, never a reading of 0%.
+      assert.deepEqual(stale.claude.pcts, ['20%', '—', '31%']);
       assert.doesNotMatch(stale.claude.remaining[0], /^\d+% remaining$/);
       assert.doesNotMatch(stale.claude.text, /est\. window budget|budget left|Projected by reset|at reset|above pace|below pace|under pace|over pace/i);
       assert(stale.claude.labels.some(l => /rolling 7d/.test(l)), 'measured rolling spend retained: ' + stale.claude.labels.join('|'));
