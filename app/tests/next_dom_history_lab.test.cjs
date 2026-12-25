@@ -350,6 +350,18 @@ const {check, finish} = createRunner();
         });
         assert.deepEqual([clamped.during, clamped.after], [0, 0], 'the wide layout clamps the scroll');
         assert.equal(clamped.end[0], clamped.end[1], `after a wide layout inside one frame: ${JSON.stringify(clamped)}`);
+        // A swipe away from the end survives a rotation to a width that still scrolls. That
+        // width clamps the scroll to its own right end, which must not pin the chart again.
+        await page.evaluate(() => { document.querySelector('.mo-chart').scrollLeft = 120; });
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        await page.setViewportSize({width: 667, height: 375});
+        await page.waitForFunction(() => { const m = document.querySelector('.mo-chart'); const max = m.scrollWidth - m.clientWidth; return max > 0 && max < 120; }, null, {timeout: 3000});
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        await page.setViewportSize({width: 393, height: 659});
+        await page.waitForFunction(() => { const m = document.querySelector('.mo-chart'); return m.scrollWidth - m.clientWidth > 120; }, null, {timeout: 3000});
+        await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+        const [swiped, end] = await page.evaluate(() => { const m = document.querySelector('.mo-chart'); return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth]; });
+        assert.ok(swiped <= 120 && swiped < end, `a manual swipe must survive a rotation, at ${swiped} of ${end}`);
         // Manual scroll away from the right edge stays preserved when picking a visible bar.
         await page.evaluate(() => {
           const m = document.querySelector('.mo-chart');

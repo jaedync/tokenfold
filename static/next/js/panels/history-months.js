@@ -105,12 +105,13 @@ export default {
       if (max > 0) pinnedToEnd = boundMc.scrollLeft >= max - 4;
     };
 
-    const onResize = () => syncScroll(boundMc);
-    const resize = new ResizeObserver(onResize);
+    const resize = new ResizeObserver(() => syncScroll(boundMc));
     // A rotation can lay the chart out wide and narrow again inside one frame. That
     // clamps scrollLeft to 0, but the size ends unchanged, so the observer stays quiet.
     // The window's resize event comes before the clamp's scroll event: pin again here,
-    // or onScroll reads the clamp as a swipe.
+    // or onScroll reads the clamp as a swipe. After a swipe, leave the new width to the
+    // observer: onScroll must ignore the clamp, or a clamp to the end pins the chart.
+    const onResize = () => { if (pinnedToEnd) syncScroll(boundMc); };
     window.addEventListener('resize', onResize);
 
     function bindChart(mc) {
