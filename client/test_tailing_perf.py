@@ -348,6 +348,20 @@ class ByteOffsetTailingTest(unittest.TestCase):
         posts = self._run_watch_with_failing_server(ticks=10, on_sleep=on_sleep)
         self.assertEqual([uids for _, uids in posts], [["g1"], ["g1", "g2"]])
 
+    def test_refused_file_is_not_retried_because_another_file_grows(self):
+        refused = self.claude_dir / "projA" / "a-refused.jsonl"
+        busy = self.claude_dir / "projA" / "b-busy.jsonl"
+        refused.write_text(_event_line("r1"))
+        busy.write_text(_event_line("b0"))
+
+        def on_sleep(_posts):
+            with open(busy, "a") as f:
+                f.write(_event_line("b"))
+
+        posts = self._run_watch_with_failing_server(ticks=30, on_sleep=on_sleep)
+        self.assertEqual(sum("r1" in uids for _, uids in posts), 1)
+        self.assertEqual(sum("b0" in uids for _, uids in posts), 30)
+
     def test_in_place_rewrite_past_the_offset_restarts_at_byte_zero(self):
         """Same inode, larger size, but the saved offset is no longer a line
         start (Claude Code removes a line in place, then appends): the tail

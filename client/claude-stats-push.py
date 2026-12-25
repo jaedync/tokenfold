@@ -748,16 +748,21 @@ def snapshot_sigs(paths):
     return sigs
 
 
-def hot_set_changed(paths, *known_sigs) -> bool:
-    """True if any file's (mtime_ns, size) signature is in none of the known_sigs
-    maps (or is brand-new). Pure stat() — no file opens, no globbing."""
+def changed_paths(paths, *known_sigs):
+    """The files whose (mtime_ns, size) signature is in none of the known_sigs
+    maps (brand-new files too). Pure stat() — no file opens, no globbing."""
+    changed = []
     for p in paths:
         sig = _file_sig(p)
-        if sig is None:
-            continue
-        if all(known.get(str(p)) != sig for known in known_sigs):
-            return True
-    return False
+        if sig is not None and all(known.get(str(p)) != sig for known in known_sigs):
+            changed.append(p)
+    return changed
+
+
+def hot_set_changed(paths, prev_sigs) -> bool:
+    """True if any hot file's (mtime_ns, size) signature differs from prev_sigs
+    (or is brand-new)."""
+    return bool(changed_paths(paths, prev_sigs))
 
 
 # ── Push cycle (shared by one-shot and watch) ──
@@ -1015,7 +1020,7 @@ def _consumed_sigs(cursors: dict) -> dict:
 def watch_loop(max_iterations=None) -> None:
     """Resident poll loop. Every HOT_POLL_S seconds, stat only the hot set
     (O(hot set), no opens, no globbing); on a signature change run a hot push
-    cycle over those files without re-globbing CLAUDE_DIR. Every RESCAN_S
+    cycle over the changed files without re-globbing CLAUDE_DIR. Every RESCAN_S
     seconds, do a full glob rescan to discover brand-new session files and
     refresh the hot set, and always tick the usage fetch (its own 300s stamp
     keeps the external cadence unchanged).
@@ -1062,9 +1067,10 @@ def watch_loop(max_iterations=None) -> None:
                 # rescan even when no events moved. Its 300s stamp gate throttles
                 # the actual Anthropic call.
                 _fetch_and_push_usage()
-            elif hot_set_changed(hot, sigs, tried):
-                tried = snapshot_sigs(hot)
-                hot_files = [(file_proj.get(str(p), _project_dir_for(p)), p) for p in hot]
+            elif changed := changed_paths(hot, sigs, tried):
+                # Only the changed files: a busy file must not retry a refused one.
+                tried = {**tried, **snapshot_sigs(changed)}
+                hot_files = [(file_proj.get(str(p), _project_dir_for(p)), p) for p in changed]
                 cursors = _run_scoped_cycle(cursors, hot_files, is_full_scan=False)
                 save_cursors(cursors)
                 sigs = _consumed_sigs(cursors)
