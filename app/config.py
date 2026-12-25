@@ -6,7 +6,13 @@ STATS_API_KEY = os.environ.get("STATS_API_KEY", "")
 READ_API_KEY = os.environ.get("TOKENFOLD_READ_API_KEY", "")
 DB_PATH = os.environ.get("DB_PATH", "/app/data/tokenfold.db")
 DASHBOARD_USER = os.environ.get("DASHBOARD_USER", "admin")
-DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")  # unset => dashboard auth disabled (open)
+DASHBOARD_PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
+# Explicit local-dev opt-in to serve dashboard reads without DASHBOARD_PASSWORD.
+# Production must leave this unset so missing DASHBOARD_PASSWORD fails closed.
+ALLOW_UNAUTHENTICATED_DASHBOARD = (
+    os.environ.get("TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD", "").strip().lower()
+    in ("1", "true", "yes")
+)
 TZ_NAME = os.environ.get("TZ", "America/Chicago")
 STATS_OWNER = os.environ.get("STATS_OWNER", "")
 IDLE_THRESHOLD_S = 300
@@ -193,6 +199,9 @@ CLAUDE_CREDENTIALS_PATH = os.environ.get("CLAUDE_CREDENTIALS_PATH", "/app/creden
 
 # Notify relay (optional — all empty = feature disabled)
 NOTIFY_TOKEN = os.environ.get("NOTIFY_TOKEN", "")
+# Dedicated read-only bearer token for GET /api/agent-state, /api/agent-events,
+# and /api/light. When set, write-only NOTIFY_TOKEN is rejected on read routes.
+AGENT_STATE_READ_TOKEN = os.environ.get("AGENT_STATE_READ_TOKEN", "")
 HA_URL = os.environ.get("HA_URL", "")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")
 HA_DEVICES = [d.strip() for d in os.environ.get("HA_DEVICES", "").split(",") if d.strip()]

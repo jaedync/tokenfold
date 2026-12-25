@@ -20,17 +20,16 @@ services:
       - DB_PATH=/app/data/claude_stats.db
       - TZ=${TZ:-America/Chicago}
       - STATS_OWNER=jaedyn
-      # Dashboard HTTP Basic auth. An UNSET password disables auth entirely
-      # (app/config.py), so these must stay here: when the deploy moved off
-      # the ~/services compose on 2026-07-22 this file lacked them and
-      # usage.jaedynchilton.com served the full dashboard unauthenticated.
+      # Dashboard HTTP Basic auth. Missing DASHBOARD_PASSWORD fails fast at
+      # compose time and fails closed (HTTP 503) inside app/auth.py.
       - DASHBOARD_USER=jaedyn
-      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD}
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:?DASHBOARD_PASSWORD must be set}
       # Prod view defaults + enterprise geo pricing, lost in the same move.
       - TOKENFOLD_DEFAULT_SCOPE=personal
       - TOKENFOLD_ENTERPRISE_GEO=us
-      # Notification relay
+      # Notification relay (NOTIFY_TOKEN writes; AGENT_STATE_READ_TOKEN reads)
       - NOTIFY_TOKEN=${NOTIFY_TOKEN}
+      - AGENT_STATE_READ_TOKEN=${AGENT_STATE_READ_TOKEN:-}
       - HA_URL=${HA_URL}
       - HA_TOKEN=${HA_TOKEN}
       - HA_DEVICES=${HA_DEVICES}

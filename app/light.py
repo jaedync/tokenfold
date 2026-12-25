@@ -9,15 +9,18 @@ Entity: light.orbb (IKEA ZHA bulb, supports xy + color_temp modes).
 """
 
 import asyncio
+import hmac
 import logging
 import time
 
-from fastapi import APIRouter, Header, Request
+from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPBasicCredentials
+from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError
 
+from . import config
+from .auth import _basic, check_dashboard_basic_auth
 from .config import (
-    HA_TOKEN,
-    HA_URL,
     ORBB_ENTITY,
     ORBB_IDLE_BRIGHTNESS,
     ORBB_IDLE_COLOR,
@@ -27,7 +30,7 @@ from .config import (
     ORBB_WORKING_BRIGHTNESS,
     ORBB_WORKING_COLOR,
 )
-from .notify import _check_auth
+from .notify import _check_auth, _check_read_auth
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -122,8 +125,40 @@ async def init_light():
 # ── Endpoints ────────────────────────────────────────────────────────
 
 
+class LightStatePayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    state: StrictStr
+    session_id: StrictStr = "anonymous"
+
+
+def _check_light_read_auth(
+    authorization: str | None,
+    x_api_key: str,
+    credentials: HTTPBasicCredentials | None,
+) -> bool:
+    """Allow authorized readers on GET /api/light: fleet read bearer token,
+    machine X-API-Key (STATS_API_KEY or READ_API_KEY), or configured Dashboard
+    Basic Auth. Always fail-closed when credentials are missing."""
+    if _check_read_auth(authorization):
+        return True
+    ingest, read = config.STATS_API_KEY, config.READ_API_KEY
+    ok_ingest = bool(ingest) and hmac.compare_digest(x_api_key, ingest)
+    ok_read = bool(read) and hmac.compare_digest(x_api_key, read)
+    if ok_ingest or ok_read:
+        return True
+    return check_dashboard_basic_auth(credentials)
+
+
 @router.get("/api/light")
-async def light_status():
+async def light_status(
+    authorization: str | None = Header(default=None),
+    x_api_key: str = Header(default="", alias="X-API-Key"),
+    credentials: HTTPBasicCredentials | None = Depends(_basic),
+):
+    if not _check_light_read_auth(authorization, x_api_key, credentials):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+
     now = time.monotonic()
     sessions = {
         sid: {"age_s": round(now - ts, 1), "ttl_remaining_s": round(ORBB_SESSION_TTL - (now - ts), 1)}
@@ -149,9 +184,19 @@ async def light_state(request: Request, authorization: str | None = Header(defau
     if not _check_auth(authorization):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    data = await request.json()
-    state = data.get("state", "").lower()
-    session_id = data.get("session_id", "anonymous")
+    try:
+        raw = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    if not isinstance(raw, dict):
+        return JSONResponse({"error": "request body must be a JSON object"}, status_code=422)
+    try:
+        parsed = LightStatePayload.model_validate(raw)
+    except ValidationError:
+        return JSONResponse({"error": "state must be 'working' or 'idle'"}, status_code=422)
+
+    state = parsed.state.lower()
+    session_id = parsed.session_id
 
     if state not in ("working", "idle"):
         return JSONResponse({"error": "state must be 'working' or 'idle'"}, status_code=400)
@@ -173,8 +218,8 @@ async def light_state(request: Request, authorization: str | None = Header(defau
         else:
             await _set_light(rgb=ORBB_IDLE_COLOR, kelvin=ORBB_IDLE_KELVIN, brightness=ORBB_IDLE_BRIGHTNESS)
     except Exception as e:
-        log.warning("Failed to set ORBB light: %s", e)
-        return JSONResponse({"ok": False, "error": str(e)}, status_code=502)
+        log.warning("Failed to set ORBB light: %s", type(e).__name__)
+        return JSONResponse({"ok": False, "error": "upstream light update failed"}, status_code=502)
 
     return {
         "ok": True,

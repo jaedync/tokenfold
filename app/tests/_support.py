@@ -62,6 +62,12 @@ class TempDBTestCase(unittest.TestCase):
         _prewarm = _patch.object(_config, "PREWARM", False)
         _prewarm.start()
         self.addCleanup(_prewarm.stop)
+        # Production fails closed when DASHBOARD_PASSWORD is unset; opt into
+        # local-dev open mode inside TempDBTestCase fixtures so existing route
+        # tests stay clean while security tests explicitly override this False.
+        _allow_unauth = _patch.object(_config, "ALLOW_UNAUTHENTICATED_DASHBOARD", True)
+        _allow_unauth.start()
+        self.addCleanup(_allow_unauth.stop)
 
     def _restore(self):
         # Background threads of this test (the cache rebuild worker an ingest

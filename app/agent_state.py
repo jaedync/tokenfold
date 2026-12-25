@@ -677,10 +677,10 @@ def reset() -> None:
 
 @router.get("/api/agent-state")
 async def get_agent_state(authorization: str | None = Header(default=None)):
-    # Same bearer token the event writers use: the fleet's ingest-only
-    # token, which cubestatusd also holds. Never unauthenticated.
-    from .notify import _check_auth
+    # Read-only bearer token (AGENT_STATE_READ_TOKEN / READ_API_KEY / STATS_API_KEY,
+    # with legacy NOTIFY_TOKEN fallback only while AGENT_STATE_READ_TOKEN is unset).
+    from .notify import _check_read_auth
 
-    if not _check_auth(authorization):
+    if not _check_read_auth(authorization):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     return snapshot()

@@ -34,12 +34,28 @@ async def lifespan(app: FastAPI):
     except Exception:
         pass
     if not config.DASHBOARD_PASSWORD:
+        if config.ALLOW_UNAUTHENTICATED_DASHBOARD:
+            print(
+                "[auth] WARNING: DASHBOARD_PASSWORD unset with "
+                "TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD enabled — dashboard "
+                "read routes are OPEN (dev mode only).",
+                flush=True,
+            )
+        else:
+            print(
+                "[auth] ERROR: DASHBOARD_PASSWORD unset — dashboard routes fail "
+                "closed (HTTP 503). Set DASHBOARD_USER/DASHBOARD_PASSWORD, or set "
+                "TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD=1 for local dev.",
+                flush=True,
+            )
+    init_notify_token()
+    if not config.AGENT_STATE_READ_TOKEN:
         print(
-            "[auth] WARNING: DASHBOARD_PASSWORD unset — dashboard is OPEN (no login). "
-            "Set DASHBOARD_USER/DASHBOARD_PASSWORD to lock it down.",
+            "[auth] NOTE: AGENT_STATE_READ_TOKEN unset — fleet read endpoints "
+            "accept legacy NOTIFY_TOKEN fallback. Set AGENT_STATE_READ_TOKEN to "
+            "separate read and write credentials.",
             flush=True,
         )
-    init_notify_token()
     if usage_fetcher.should_run():
         usage_fetcher.start()
     else:

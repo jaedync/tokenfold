@@ -48,7 +48,8 @@ class GracefulShutdownTest(unittest.TestCase):
         args[args.index("--port") + 1] = str(port)
         tmp = tempfile.mkdtemp()
         env = dict(os.environ, DB_PATH=os.path.join(tmp, "t.db"), STATS_API_KEY="x",
-                   TOKENFOLD_PREWARM="0", TOKENFOLD_PRICING_FETCH="0", DASHBOARD_PASSWORD="")
+                   TOKENFOLD_PREWARM="0", TOKENFOLD_PRICING_FETCH="0",
+                   DASHBOARD_PASSWORD="", TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD="1")
         log = open(os.path.join(tmp, "server.log"), "w+")
         proc = subprocess.Popen([sys.executable, "-m", "uvicorn", *args], cwd=ROOT, env=env,
                                 stdout=log, stderr=subprocess.STDOUT)

@@ -85,12 +85,12 @@ def reset() -> None:
 @router.get("/api/agent-events")
 async def agent_events(request: Request,
                        authorization: str | None = Header(default=None)):
-    # Same bearer token the fleet ingest and /api/agent-state use; never
-    # unauthenticated. Import inside the handler to avoid a notify <-> events
-    # import cycle.
-    from .notify import _check_auth
+    # Read-only bearer token (AGENT_STATE_READ_TOKEN / READ_API_KEY / STATS_API_KEY,
+    # with legacy NOTIFY_TOKEN fallback only while AGENT_STATE_READ_TOKEN is unset).
+    # Import inside the handler to avoid a notify <-> events import cycle.
+    from .notify import _check_read_auth
 
-    if not _check_auth(authorization):
+    if not _check_read_auth(authorization):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     queue: "asyncio.Queue" = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
     _subscribers.add(queue)

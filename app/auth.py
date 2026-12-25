@@ -9,20 +9,36 @@ import app.config as config
 _basic = HTTPBasic(auto_error=False)
 
 
-def require_dashboard_auth(credentials: HTTPBasicCredentials | None = Depends(_basic)):
-    """Enforce HTTP Basic Auth on human-facing routes. Reads creds FRESH from
-    app.config each call (so tests can monkeypatch). If DASHBOARD_PASSWORD is unset,
-    auth is DISABLED (open) — a startup warning is logged in main.py."""
+def check_dashboard_basic_auth(credentials: HTTPBasicCredentials | None) -> bool:
+    """Return True iff DASHBOARD_PASSWORD is configured and Basic credentials match.
+
+    Always fail-closed when DASHBOARD_PASSWORD is unset (never honors
+    ALLOW_UNAUTHENTICATED_DASHBOARD).
+    """
     password = config.DASHBOARD_PASSWORD
-    if not password:
-        return  # auth disabled (open) — see main.py startup warning
+    if not password or credentials is None:
+        return False
     user = config.DASHBOARD_USER or "admin"
-    if credentials is None:
-        _unauthorized()
-    # constant-time compare BOTH fields; evaluate both to avoid early-out timing leaks
+    # Constant-time compare BOTH fields; evaluate both to avoid early-out timing leaks.
     u_ok = hmac.compare_digest(credentials.username, user)
     p_ok = hmac.compare_digest(credentials.password, password)
-    if not (u_ok and p_ok):
+    return u_ok and p_ok
+
+
+def require_dashboard_auth(credentials: HTTPBasicCredentials | None = Depends(_basic)):
+    """Enforce HTTP Basic Auth on human-facing routes. Reads creds FRESH from
+    app.config each call (so tests can monkeypatch). Fails closed with 503 when
+    DASHBOARD_PASSWORD is unset unless ALLOW_UNAUTHENTICATED_DASHBOARD is
+    explicitly enabled for local development."""
+    password = config.DASHBOARD_PASSWORD
+    if not password:
+        if config.ALLOW_UNAUTHENTICATED_DASHBOARD:
+            return
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Dashboard authentication is not configured",
+        )
+    if not check_dashboard_basic_auth(credentials):
         _unauthorized()
 
 

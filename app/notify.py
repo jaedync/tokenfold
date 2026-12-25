@@ -7,23 +7,22 @@ data), so notifications show "Response complete" without cost or model info.
 import asyncio
 import hmac
 import logging
+import re
 import secrets
 import sys
 import time
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError, field_validator
 
-from . import agent_events, agent_state
+from . import agent_events, agent_state, config
 from .config import (
     AGENT_PRESENCE_DAMPING_S,
-    HA_DEVICES,
-    HA_TOKEN,
-    HA_URL,
     NOTIFY_TOKEN,
     RECEIPT_QUIET_S,
-    STATS_API_KEY,
 )
 from .db import get_conn, write_txn
 from .pricing import compute_cost, display_model
@@ -32,6 +31,55 @@ router = APIRouter()
 log = logging.getLogger(__name__)
 
 _notify_token: str = NOTIFY_TOKEN
+_DEVICE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_MAX_DEVICES = 16
+
+
+def _validate_devices(value: Any) -> list[str] | None:
+    """Validate optional notify target list against strict HA service names."""
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ValueError("devices must be a list of strings")
+    if len(value) > _MAX_DEVICES:
+        raise ValueError(f"devices may contain at most {_MAX_DEVICES} entries")
+    cleaned: list[str] = []
+    for item in value:
+        if type(item) is not str or not _DEVICE_RE.fullmatch(item):
+            raise ValueError("invalid notify device name")
+        if item not in cleaned:
+            cleaned.append(item)
+    return cleaned
+
+
+class NotifyMessagePayload(BaseModel):
+    """Strict allowlist for non-event custom notification requests."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: StrictStr | None = None
+    message: StrictStr | None = None
+    data: dict[str, Any] | None = None
+    devices: list[str] | None = None
+
+    @field_validator("devices", mode="before")
+    @classmethod
+    def check_devices(cls, v: Any) -> list[str] | None:
+        return _validate_devices(v)
+
+
+class NotifyEventPayload(BaseModel):
+    """Structured fleet hook event payload; strictly validates event & devices."""
+
+    model_config = ConfigDict(extra="allow")
+
+    event: StrictStr
+    devices: list[str] | None = None
+
+    @field_validator("devices", mode="before")
+    @classmethod
+    def check_devices(cls, v: Any) -> list[str] | None:
+        return _validate_devices(v)
 
 
 def init_notify_token():
@@ -66,16 +114,44 @@ def init_notify_token():
 
 
 def _check_auth(authorization: str | None) -> bool:
+    """Write auth for POST /api/notify and POST /api/light.
+
+    Accepts NOTIFY_TOKEN or STATS_API_KEY only; never accepts read-only tokens.
+    """
     if not authorization or not authorization.startswith("Bearer "):
         return False
     token = authorization[7:]
-    # Constant-time compare; keep the fail-closed guards so an empty configured
-    # token can never match an empty/absent bearer token.
-    if _notify_token and hmac.compare_digest(token or "", _notify_token or ""):
-        return True
-    if STATS_API_KEY and hmac.compare_digest(token or "", STATS_API_KEY or ""):
-        return True
-    return False
+    ingest = config.STATS_API_KEY
+    # Constant-time compare both keys; keep fail-closed guards so an empty
+    # configured token can never match an empty/absent bearer token.
+    ok_notify = bool(_notify_token) and hmac.compare_digest(token or "", _notify_token or "")
+    ok_ingest = bool(ingest) and hmac.compare_digest(token or "", ingest or "")
+    return ok_notify or ok_ingest
+
+
+def _check_read_auth(authorization: str | None) -> bool:
+    """Read auth for GET /api/agent-state, GET /api/agent-events, and GET /api/light.
+
+    Accepts AGENT_STATE_READ_TOKEN, TOKENFOLD_READ_API_KEY (READ_API_KEY), or
+    STATS_API_KEY. Falls back to NOTIFY_TOKEN only while AGENT_STATE_READ_TOKEN
+    is unset so live displays keep working until cutover; once
+    AGENT_STATE_READ_TOKEN is configured, write-only NOTIFY_TOKEN is rejected.
+    """
+    if not authorization or not authorization.startswith("Bearer "):
+        return False
+    token = authorization[7:]
+    read_tok = config.AGENT_STATE_READ_TOKEN
+    ha_read = config.READ_API_KEY
+    ingest = config.STATS_API_KEY
+    ok_read = bool(read_tok) and hmac.compare_digest(token or "", read_tok or "")
+    ok_ha_read = bool(ha_read) and hmac.compare_digest(token or "", ha_read or "")
+    ok_ingest = bool(ingest) and hmac.compare_digest(token or "", ingest or "")
+    ok_legacy_notify = (
+        (not read_tok)
+        and bool(_notify_token)
+        and hmac.compare_digest(token or "", _notify_token or "")
+    )
+    return ok_read or ok_ha_read or ok_ingest or ok_legacy_notify
 
 
 def _format_duration(seconds: int) -> str:
@@ -157,36 +233,56 @@ def _build_ha_payload(data: dict) -> dict:
     return {"title": f"Claude Code ({project})", "message": ""}
 
 
-async def _relay_to_ha(payload: dict, devices: list | None = None):
+async def _relay_to_ha(payload: dict, devices: list[str] | None = None):
     """Send notification to Home Assistant devices. No-op if HA is not configured."""
-    if not HA_URL or not HA_TOKEN:
+    ha_url = config.HA_URL
+    ha_token = config.HA_TOKEN
+    if not ha_url or not ha_token:
         return []
 
-    targets = devices or HA_DEVICES
+    configured = list(dict.fromkeys(
+        d for d in config.HA_DEVICES
+        if isinstance(d, str) and _DEVICE_RE.fullmatch(d)
+    ))
+    if devices is not None:
+        validated = _validate_devices(devices) or []
+        if configured:
+            allowed_set = set(configured)
+            targets = [d for d in validated if d in allowed_set]
+        else:
+            targets = validated
+    else:
+        targets = configured
+
     if not targets:
         return []
 
-    if "message" not in payload:
-        payload["message"] = ""
+    body = dict(payload)
+    if "message" not in body:
+        body["message"] = ""
 
     headers = {
-        "Authorization": f"Bearer {HA_TOKEN}",
+        "Authorization": f"Bearer {ha_token}",
         "Content-Type": "application/json",
     }
 
+    base_url = ha_url.rstrip("/")
     errors = []
-    async with httpx.AsyncClient(timeout=8) as client:
+    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
         for device in targets:
             try:
                 r = await client.post(
-                    f"{HA_URL}/api/services/notify/{device}",
+                    f"{base_url}/api/services/notify/{device}",
                     headers=headers,
-                    json=payload,
+                    json=body,
                 )
                 r.raise_for_status()
+            except httpx.HTTPStatusError as e:
+                errors.append(f"{device}: upstream notify failed")
+                log.warning("Failed to notify %s: HTTP %s", device, e.response.status_code)
             except Exception as e:
-                errors.append(f"{device}: {e}")
-                log.warning("Failed to notify %s: %s", device, e)
+                errors.append(f"{device}: upstream notify failed")
+                log.warning("Failed to notify %s: %s", device, type(e).__name__)
 
     return errors
 
@@ -354,9 +450,30 @@ async def notify(request: Request, authorization: str | None = Header(default=No
     if not _check_auth(authorization):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
 
-    data = await request.json()
+    try:
+        raw = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid JSON"}, status_code=400)
+    if not isinstance(raw, dict):
+        return JSONResponse({"error": "request body must be a JSON object"}, status_code=422)
 
-    event = data.get("event")
+    if "event" in raw and raw["event"] is not None:
+        try:
+            parsed_event = NotifyEventPayload.model_validate(raw)
+        except ValidationError:
+            return JSONResponse({"error": "invalid notify payload"}, status_code=422)
+        data = raw
+        validated_devices = parsed_event.devices
+        event = parsed_event.event
+    else:
+        try:
+            parsed_msg = NotifyMessagePayload.model_validate(raw)
+        except ValidationError:
+            return JSONResponse({"error": "invalid notify payload"}, status_code=422)
+        data = raw
+        validated_devices = parsed_msg.devices
+        event = None
+
     session_id = None
     if event is not None:
         machine = data.get("machine", "")
@@ -491,7 +608,7 @@ async def notify(request: Request, authorization: str | None = Header(default=No
             # fires at the end of EVERY main-loop turn, including handoff turns,
             # so hold the built receipt and let the quiet-window flush decide.
             _store_pending_receipt(session_id, _build_ha_payload(data),
-                                   data.get("devices"))
+                                   validated_devices)
             # Best-effort ORBB light: go idle if no active sessions remain.
             try:
                 from .light import signal_idle
@@ -500,14 +617,20 @@ async def notify(request: Request, authorization: str | None = Header(default=No
                 pass
             return {"ok": True, "state": "idle"}
 
-    if "event" in data:
+    if event is not None:
         ha_payload = _build_ha_payload(data)
-        devices = data.get("devices")
+        devices = validated_devices
         if event in WAITING_EVENTS:
             ha_payload = _aggregate_waiting_payload(ha_payload)
     else:
-        ha_payload = dict(data)
-        devices = ha_payload.pop("devices", None)
+        ha_payload = {}
+        if parsed_msg.title is not None:
+            ha_payload["title"] = parsed_msg.title
+        if parsed_msg.message is not None:
+            ha_payload["message"] = parsed_msg.message
+        if parsed_msg.data is not None:
+            ha_payload["data"] = parsed_msg.data
+        devices = validated_devices
 
     errors = await _relay_to_ha(ha_payload, devices)
 
