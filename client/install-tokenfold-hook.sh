@@ -40,6 +40,9 @@
 #
 # Exit codes: 0 = success (installed and/or verified), non-zero = failure.
 set -euo pipefail
+# The crontab backup, settings.json and logs can hold secrets: keep every file
+# that this script (and the push that it runs) creates private to the user.
+umask 077
 
 HOOKS_DIR="$HOME/.claude/usage-telemetry"
 CONFIG_DIR="$HOME/.config"
@@ -267,11 +270,10 @@ EOF
   chmod +x "$HOOKS_DIR/hook.sh"
   ok "hook scripts installed in $HOOKS_DIR"
 
-  # 2. Config: URL (world-readable) + token (0600, atomic). Only writes the token we resolved.
+  # 2. Config: URL + token (0600, atomic). Only writes the token we resolved.
   mkdir -p "$CONFIG_DIR"
   printf '%s' "$URL" > "$CONFIG_DIR/notify-relay-url"
   (
-    umask 077
     tmp_key="$(mktemp "$CONFIG_DIR/.tokenfold-api-key.XXXXXX")"
     printf '%s' "$TOKEN" > "$tmp_key"
     chmod 600 "$tmp_key"
@@ -403,7 +405,7 @@ if [ "$VERIFY_ONLY" -eq 0 ] && [ "$DO_PUSH" -eq 1 ]; then
   TOKENFOLD_API_KEY="$TOKEN"; export TOKENFOLD_API_KEY
   TOKENFOLD_VERBOSE=1; export TOKENFOLD_VERBOSE  # so the pusher reports its accepted/dupe tally
   mkdir -p "$HOOKS_DIR"
-  verify_log="$(umask 077 && mktemp "$HOOKS_DIR/push-verify.log.XXXXXX")"
+  verify_log="$(mktemp "$HOOKS_DIR/push-verify.log.XXXXXX")"
   # Run the pusher in the foreground here (not the detaching wrapper) so we can read its result.
   if python3 "$HOOKS_DIR/tokenfold-push.py" >"$verify_log" 2>&1; then
     sent="$(grep -Eo 'Done: [0-9]+ accepted, [0-9]+ duplicates' "$verify_log" | tail -1 || true)"

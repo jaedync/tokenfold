@@ -12,6 +12,8 @@
 # Requires: jq
 
 set -e
+# The relay token and settings.json can hold secrets: create files private.
+umask 077
 
 RELAY_URL="$1"
 RELAY_TOKEN="$2"
@@ -28,11 +30,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOOKS_DIR="$HOME/.claude/hooks"
 SETTINGS="$HOME/.claude/settings.json"
 
-# 1. Save relay config (token created atomically under umask 077)
+# 1. Save relay config (token created atomically)
 mkdir -p "$HOME/.config"
 printf '%s\n' "$RELAY_URL" > "$HOME/.config/notify-relay-url"
 (
-  umask 077
   tmp_tok="$(mktemp "$HOME/.config/.notify-relay-token.XXXXXX")"
   printf '%s\n' "$RELAY_TOKEN" > "$tmp_tok"
   chmod 600 "$tmp_tok"

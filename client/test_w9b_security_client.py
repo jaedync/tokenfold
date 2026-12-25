@@ -120,6 +120,38 @@ class TF04InstallerHygieneTest(unittest.TestCase):
             tok_file = pathlib.Path(home) / ".config" / "notify-relay-token"
             self.assertEqual(tok_file.read_text().strip(), "tok-secret")
             self.assertEqual(stat.S_IMODE(tok_file.stat().st_mode), 0o600)
+            settings = pathlib.Path(home) / ".claude" / "settings.json"
+            self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+
+    def test_installer_keeps_crontab_backup_and_settings_private(self):
+        """The legacy cron line and settings.json env can hold the API key."""
+        for extra in (["--no-push"], ["--cleanup-only"]):
+            with self.subTest(args=extra), tempfile.TemporaryDirectory() as tmp:
+                home, stubs = pathlib.Path(tmp) / "home", pathlib.Path(tmp) / "bin"
+                (home / ".claude").mkdir(parents=True)
+                stubs.mkdir()
+                settings = home / ".claude" / "settings.json"
+                settings.write_text('{"env": {"SECRET": "x"}}')
+                settings.chmod(0o600)
+                for name, body in (
+                    ("crontab", 'if [ "$1" = -l ]; then echo "@daily true"; echo "* * * * * TOKENFOLD_API_KEY=k python3 claude-stats-push.py"; '
+                                'else cat >/dev/null; fi'),
+                    ("curl", "printf 200"),
+                ):
+                    (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
+                    (stubs / name).chmod(0o755)
+                env = {**os.environ, "HOME": str(home), "PATH": f"{stubs}:{os.environ['PATH']}"}
+                cmd = f'umask 022 && exec "{BASH}" "$@"'
+                r = subprocess.run(
+                    [BASH, "-c", cmd, "sh", str(HERE / "install-tokenfold-hook.sh"),
+                     "--url", "https://example.invalid", "--token", "tok", *extra],
+                    capture_output=True, text=True, env=env, timeout=30,
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                backups = list(home.glob(".tokenfold-crontab.bak-*"))
+                self.assertEqual(len(backups), 1)
+                for path in (backups[0], settings):
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path.name)
 
 
 class TF05RedirectAndUrlValidationTest(unittest.TestCase):
