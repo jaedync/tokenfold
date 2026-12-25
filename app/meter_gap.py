@@ -17,9 +17,9 @@ from .read_cache import ReadCache
 # a day must miss both a fixed amount and a share of the bill to count.
 GAP_MIN_USD = 20.0
 GAP_MIN_SHARE = 0.25
-# A fall of more than half, or any fall across a UTC month start, is the
-# billing-cycle rollover (the meter restarts from zero). Any other fall is
-# two machines' readings arriving out of order.
+# A fall of more than half, or a fall at a UTC month start (is_old_balance has
+# the exception), is the billing-cycle rollover (the meter restarts from zero).
+# Any other fall is two machines' readings arriving out of order.
 ROLLOVER_SHARE = 0.5
 # Gaps cover every day with readings, so each work ledger body carries the
 # same list whatever its period. Bounded so a cold build stays cheap.
@@ -88,7 +88,18 @@ def _utc_month_start(epoch: float) -> float:
     return d.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
-_ROLLOVER_GRACE_S = 6 * 3600
+# The meter can restart a little after the UTC month starts. Until then two
+# machines can still report the old balance out of order: a fall of less than
+# 10% in this time is such a pair, not the restart.
+ROLLOVER_GRACE_S = 6 * 3600
+OUT_OF_ORDER_SHARE = 0.9
+
+
+def is_old_balance(before: float, after: float, epoch: float) -> bool:
+    """True when `after`, read at `epoch` just after a UTC month start, still
+    shows the balance `before` of the old billing cycle."""
+    return (epoch - _utc_month_start(epoch) < ROLLOVER_GRACE_S
+            and after >= before * OUT_OF_ORDER_SHARE)
 
 
 def _billed(span) -> float:
@@ -97,8 +108,9 @@ def _billed(span) -> float:
     rolled_months = set()
     for (ta, a), (tb, b) in zip(span, span[1:]):
         mb = _month(tb)
-        in_grace = (tb - _utc_month_start(tb)) < _ROLLOVER_GRACE_S and mb not in rolled_months
-        rollover = b < a and (b < a * ROLLOVER_SHARE or _month(ta) != mb or in_grace)
+        in_grace = (tb - _utc_month_start(tb)) < ROLLOVER_GRACE_S and mb not in rolled_months
+        rollover = (b < a and not is_old_balance(a, b, tb)
+                    and (b < a * ROLLOVER_SHARE or _month(ta) != mb or in_grace))
         if rollover:
             rolled_months.add(mb)
         total += b if rollover else b - a

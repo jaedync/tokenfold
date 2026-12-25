@@ -61,14 +61,6 @@ def _current_cycle(readings):
     return readings[start:]
 
 
-def _meter_readings(conn, month_start, now):
-    rows = conn.execute(
-        "SELECT fetched_epoch, used_cents FROM extra_usage_readings "
-        "WHERE fetched_epoch >= ? AND fetched_epoch <= ? "
-        "ORDER BY fetched_epoch", (month_start, now)).fetchall()
-    return [(r["fetched_epoch"], r["used_cents"] / 100.0) for r in rows]
-
-
 def _manual_readings(conn, month_label, now):
     rows = conn.execute(
         "SELECT recorded_epoch, amount_usd FROM billing_readings "

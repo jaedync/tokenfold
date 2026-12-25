@@ -29,7 +29,8 @@ from zoneinfo import ZoneInfo
 from .config import TZ_NAME
 from .cost_windows import compute_window_cost
 from .db import write_txn
-from .meter_gap import local_days, meter_days, read_meter, window_cost
+from .meter_gap import (ROLLOVER_GRACE_S, is_old_balance, local_days, meter_days,
+                        read_meter, window_cost)
 
 _TZ = ZoneInfo(TZ_NAME)
 
@@ -41,10 +42,6 @@ METER_STALE_S = 48 * 3600
 # heartbeat so live pushes stay fresh under both QUOTA_STALE_AFTER_S (1 h) and
 # METER_STALE_S (48 h), and always recorded when crossing a UTC month start.
 METER_HEARTBEAT_S = 1800
-# Billing-cycle rollover can lag UTC midnight slightly: a reading inside this
-# grace window that has not dropped below a recent positive prior-month reading
-# is treated as prior-cycle carry-over until the drop arrives.
-ROLLOVER_GRACE_S = 6 * 3600
 # Bounded clock-skew ceiling for accepting a slightly future-stamped meter
 # reading without leaking future-month rows into historical `now` queries.
 METER_CLOCK_SKEW_S = 900
@@ -231,7 +228,8 @@ def _cycle_rows(conn: sqlite3.Connection, month_start: float, now: float):
 
     Shared by EnterpriseMonthState and month_trajectory so rollover boundaries
     never disagree across surfaces:
-    - Any drop in used_cents inside the month marks the new cycle start.
+    - Any drop in used_cents inside the month marks the new cycle start, except
+      a small one just after month_start (meter_gap.is_old_balance).
     - If no drop occurred yet inside ROLLOVER_GRACE_S of month_start and the
       prior month ended with positive spend within METER_STALE_S, readings at
       or above that prior-month balance are pre-rollover carry-over and are
@@ -248,7 +246,8 @@ def _cycle_rows(conn: sqlite3.Connection, month_start: float, now: float):
         return []
     drop_idx = 0
     for i in range(1, len(rows)):
-        if rows[i]["used_cents"] < rows[i - 1]["used_cents"]:
+        before, after = rows[i - 1]["used_cents"], rows[i]["used_cents"]
+        if after < before and not is_old_balance(before, after, rows[i]["fetched_epoch"]):
             drop_idx = i
     if drop_idx > 0:
         return rows[drop_idx:]
@@ -259,7 +258,8 @@ def _cycle_rows(conn: sqlite3.Connection, month_start: float, now: float):
     ).fetchone()
     if (prev is not None and prev["used_cents"] > 0
             and (month_start - prev["fetched_epoch"]) <= METER_STALE_S
-            and rows[0]["used_cents"] >= prev["used_cents"]
+            and is_old_balance(prev["used_cents"], rows[0]["used_cents"],
+                               rows[0]["fetched_epoch"])
             and rows[-1]["fetched_epoch"] < month_start + ROLLOVER_GRACE_S):
         return []
     return rows
