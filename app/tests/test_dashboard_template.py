@@ -634,7 +634,7 @@ class WindowAnchoredSpendRowsTest(unittest.TestCase):
         rolling-7d fallback is showing — window-anchored stats reset WITH
         the window."""
         self.assertIn(
-            "if (!limitWindow && wPct < 1 && (weekCost > 0 || weekActiveMin > 0))",
+            "if (!limitWindow && !wUnknown && wPct < 1 && (weekCost > 0 || weekActiveMin > 0))",
             self.tpl)
 
 
