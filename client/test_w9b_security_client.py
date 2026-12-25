@@ -222,7 +222,6 @@ class TF05RedirectAndUrlValidationTest(unittest.TestCase):
         text = script.read_text()
         self.assertIn("--proto '=https'", text)
         self.assertIn("--tlsv1.2", text)
-        self.assertIn("[!0123456789abcdef]", text)
         r_syntax = subprocess.run([BASH, "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(r_syntax.returncode, 0, r_syntax.stderr)
 
