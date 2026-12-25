@@ -403,9 +403,9 @@ class EnterpriseLockedLimitHistoryTest(TempDBTestCase):
     PERSIST personal Max limit history (POST /api/usage gate) nor SERVE it
     (GET /api/limit-history), even when data is already present."""
 
-    def test_store_usage_locked_writes_no_limit_history(self):
-        """The meta.oauth_usage snapshot write is unchanged (existing
-        behavior), but the NEW limit_readings history write must be gated."""
+    def test_store_usage_locked_writes_no_snapshot_or_limit_history(self):
+        """Under LOCKED_SCOPE='enterprise', POST /api/usage must not persist
+        personal OAuth snapshots (meta.oauth_usage) or limit_readings."""
         usage = json.loads(FIXTURE_PATH.read_text())
         import app.config as cfg
         from unittest.mock import patch
@@ -414,9 +414,10 @@ class EnterpriseLockedLimitHistoryTest(TempDBTestCase):
             r = c.post("/api/usage", json={"usage": usage},
                        headers={"X-API-Key": self.api_key})
         self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["status"], "ignored_locked_scope")
         meta = self.conn.execute(
             "SELECT value FROM meta WHERE key='oauth_usage'").fetchone()
-        self.assertIsNotNone(meta, "meta snapshot write must stay as-is")
+        self.assertIsNone(meta, "locked instance must persist NO personal oauth_usage snapshot")
         n = self.conn.execute(
             "SELECT COUNT(*) c FROM limit_readings").fetchone()["c"]
         self.assertEqual(n, 0, "locked instance must persist NO limit history")

@@ -21,6 +21,7 @@ started (the meter counts up from zero).
 import math
 import sqlite3
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -36,6 +37,14 @@ _TZ = ZoneInfo(TZ_NAME)
 # Inside its own UTC month it stays the base of the month-to-date figure
 # (meter_anchor); after the month turns over consumers use the estimate.
 METER_STALE_S = 48 * 3600
+# Unchanged readings are deduped for up to this interval, then recorded as a
+# heartbeat so live pushes stay fresh under both QUOTA_STALE_AFTER_S (1 h) and
+# METER_STALE_S (48 h), and always recorded when crossing a UTC month start.
+METER_HEARTBEAT_S = 1800
+# Billing-cycle rollover can lag UTC midnight slightly: a reading inside this
+# grace window that has not dropped below a recent positive prior-month reading
+# is treated as prior-cycle carry-over until the drop arrives.
+ROLLOVER_GRACE_S = 6 * 3600
 # A meter limit older than this no longer overrides the stored budget, so
 # the budget becomes editable again once no enterprise machine reports.
 REMEMBERED_LIMIT_MAX_AGE_S = 92 * 86400
@@ -82,11 +91,15 @@ def record_meter_reading(conn: sqlite3.Connection, machine: str,
     # the same reading must not both pass the check-then-insert.
     with write_txn(conn) as conn:
         prev = conn.execute(
-            "SELECT used_cents, limit_cents FROM extra_usage_readings "
+            "SELECT fetched_epoch, used_cents, limit_cents FROM extra_usage_readings "
             "ORDER BY fetched_epoch DESC LIMIT 1").fetchone()
         if prev is not None and prev["used_cents"] == used \
                 and prev["limit_cents"] == limit:
-            return False
+            prev_epoch = prev["fetched_epoch"]
+            crossed_month = _utc_month_start(fetched_epoch) > _utc_month_start(prev_epoch)
+            heartbeat_due = (fetched_epoch - prev_epoch) >= METER_HEARTBEAT_S
+            if not crossed_month and not heartbeat_due:
+                return False
 
         conn.execute(
             "INSERT INTO extra_usage_readings"
@@ -177,6 +190,108 @@ def meter_anchor(conn: sqlite3.Connection, meter: Optional[dict],
     }
 
 
+def _row_to_meter(row) -> dict:
+    return {
+        "used_usd": round(row["used_cents"] / 100.0, 2),
+        "limit_usd": (round(row["limit_cents"] / 100.0, 2)
+                      if row["limit_cents"] is not None else None),
+        "utilization": row["utilization"],
+        "fetched_epoch": row["fetched_epoch"],
+        "machine": row["machine"],
+    }
+
+
+def _cycle_rows(conn: sqlite3.Connection, month_start: float, now: float):
+    """Rows belonging to the active billing cycle inside [month_start, now].
+
+    Shared by EnterpriseMonthState and month_trajectory so rollover boundaries
+    never disagree across surfaces:
+    - Any drop in used_cents inside the month marks the new cycle start.
+    - If no drop occurred yet inside ROLLOVER_GRACE_S of month_start and the
+      prior month ended with positive spend within METER_STALE_S, readings at
+      or above that prior-month balance are pre-rollover carry-over and are
+      excluded until the meter resets.
+    """
+    rows = conn.execute(
+        "SELECT fetched_epoch, machine, used_cents, limit_cents, utilization "
+        "FROM extra_usage_readings "
+        "WHERE fetched_epoch >= ? AND fetched_epoch <= ? "
+        "ORDER BY fetched_epoch",
+        (month_start, now),
+    ).fetchall()
+    if not rows:
+        return []
+    drop_idx = 0
+    for i in range(1, len(rows)):
+        if rows[i]["used_cents"] < rows[i - 1]["used_cents"]:
+            drop_idx = i
+    if drop_idx > 0:
+        return rows[drop_idx:]
+    prev = conn.execute(
+        "SELECT fetched_epoch, used_cents FROM extra_usage_readings "
+        "WHERE fetched_epoch < ? ORDER BY fetched_epoch DESC LIMIT 1",
+        (month_start,),
+    ).fetchone()
+    if (prev is not None and prev["used_cents"] > 0
+            and (month_start - prev["fetched_epoch"]) <= METER_STALE_S
+            and rows[0]["used_cents"] >= prev["used_cents"]
+            and rows[-1]["fetched_epoch"] < month_start + ROLLOVER_GRACE_S):
+        return []
+    return rows
+
+
+def current_cycle_readings(conn: sqlite3.Connection, month_start: float,
+                           now: float) -> list[tuple[float, float]]:
+    """[(fetched_epoch, used_usd), ...] for the active cycle in [month_start, now]."""
+    return [(r["fetched_epoch"], r["used_cents"] / 100.0)
+            for r in _cycle_rows(conn, month_start, now)]
+
+
+@dataclass(frozen=True)
+class EnterpriseMonthState:
+    """Single resolved enterprise billing-meter state shared across surfaces."""
+    source: str  # 'meter' | 'meter_anchored' | 'estimate'
+    meter: Optional[dict]
+    fresh: bool
+    anchored: Optional[dict]
+    remembered_limit_usd: Optional[float]
+
+
+def resolve_enterprise_month_state(conn: sqlite3.Connection,
+                                   now: Optional[float] = None) -> EnterpriseMonthState:
+    """Resolve current-month meter authority, anchoring, and remembered limit once."""
+    now = time.time() if now is None else now
+    month_start = _utc_month_start(now)
+    remembered = remembered_limit_usd(conn, now)
+    latest = latest_meter(conn)
+    if latest is None:
+        return EnterpriseMonthState(
+            source="estimate", meter=None, fresh=False,
+            anchored=None, remembered_limit_usd=remembered,
+        )
+    # Clock-skewed future readings stay fresh as-is (never anchored).
+    if latest["fetched_epoch"] > now:
+        return EnterpriseMonthState(
+            source="meter", meter=latest, fresh=True,
+            anchored=None, remembered_limit_usd=remembered,
+        )
+    cycle = _cycle_rows(conn, month_start, now)
+    if not cycle:
+        return EnterpriseMonthState(
+            source="estimate", meter=latest, fresh=False,
+            anchored=None, remembered_limit_usd=remembered,
+        )
+    active = _row_to_meter(cycle[-1])
+    fresh = meter_is_fresh(active, now)
+    anchored = None if fresh else meter_anchor(conn, active, now)
+    source = ("meter" if fresh else
+              "meter_anchored" if anchored is not None else "estimate")
+    return EnterpriseMonthState(
+        source=source, meter=active, fresh=fresh,
+        anchored=anchored, remembered_limit_usd=remembered,
+    )
+
+
 def build_meter_payload(conn: sqlite3.Connection, scope: str,
                         days: int = 30,
                         now: Optional[float] = None) -> Optional[dict]:
@@ -185,14 +300,14 @@ def build_meter_payload(conn: sqlite3.Connection, scope: str,
     dashboard hides the section entirely)."""
     if scope != "enterprise":
         return None
-    meter = latest_meter(conn)
-    if meter is None:
+    state = resolve_enterprise_month_state(conn, now)
+    if state.meter is None:
         return None
     return {
-        **meter,
-        "fresh": meter_is_fresh(meter, now),
-        "anchored": meter_anchor(conn, meter, now),
-        "remembered_limit_usd": remembered_limit_usd(conn, now),
+        **state.meter,
+        "fresh": state.fresh,
+        "anchored": state.anchored,
+        "remembered_limit_usd": state.remembered_limit_usd,
         "daily": daily_meter_deltas(conn, days, now),
     }
 

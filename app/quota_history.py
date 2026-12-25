@@ -4,12 +4,14 @@ Legacy server/client polls were one feed. They are not comparable to Meridian's
 account/profile observations, even when bucket names and reset anchors match.
 Never delete the old evidence or merely clamp a resulting negative slope.
 """
-from .claude_usage import MANAGED_SOURCE, managed_source_owns_usage
+from .claude_usage import MANAGED_SOURCE, OwnershipState, ownership_state
 
 
 def active_history_source(conn):
     """Resolve once per read operation, not independently for each SQL query."""
-    return MANAGED_SOURCE if managed_source_owns_usage(conn) else None
+    return (MANAGED_SOURCE
+            if ownership_state(conn, check_lock=False) is OwnershipState.MANAGED_OWNED
+            else None)
 
 
 def history_source_filter(source):

@@ -1,5 +1,6 @@
 """FastAPI app entry point."""
 
+import json
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -96,9 +97,9 @@ def _backfill_if_needed():
     """Rebuild empty or invalidated rollups before serving/warming the cache.
 
     Each day commits atomically. A failing day is logged and skipped so a bad
-    day cannot crash-loop startup; the pending marker then stays durable, so
-    the next startup retries ALL days even if some rows already exist. Days
-    queued by queue_rollup_days alone are re-rolled the same way.
+    day cannot crash-loop startup; when other days succeed, the durable retry
+    marker is narrowed to only the failed days so the next startup does not
+    repeat all-history rebuilds.
     """
     conn = get_conn()
     pending = conn.execute(
@@ -117,7 +118,7 @@ def _backfill_if_needed():
         days = [r['day'] for r in conn.execute('SELECT DISTINCT day FROM events ORDER BY day')]
     else:
         days = sorted(queued)
-    started, failed = time.monotonic(), []
+    started, succeeded, failed = time.monotonic(), set(), []
     logger.warning("rebuilding daily rollups for %d days before serving", len(days))
     for i, day in enumerate(days, 1):
         # Match normal daily ingest: never group requests from unrelated days
@@ -127,15 +128,29 @@ def _backfill_if_needed():
         except Exception:
             logger.exception("daily rollup rebuild failed for %s; retried next startup", day)
             failed.append(day)
+        else:
+            succeeded.add(day)
         if i % BACKFILL_PROGRESS_EVERY == 0:
             logger.warning("rebuilt %d/%d days (%.0f s)", i, len(days), time.monotonic() - started)
     if failed:
         logger.error("daily rollup rebuild incomplete: %d of %d days failed", len(failed), len(days))
+        from . import rollup_queue
+        with write_txn(conn):
+            remaining = sorted((queued_rollup_days(conn) - succeeded) | set(failed))
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                         (ROLLUP_DAYS_KEY, json.dumps(remaining)))
+            # Narrow full-rebuild marker to only the remaining failed days once
+            # daily_summary has materialized rows, so next startup skips good days.
+            if every_day and succeeded and conn.execute("SELECT 1 FROM daily_summary LIMIT 1").fetchone():
+                conn.execute("DELETE FROM meta WHERE key='daily_summary_rebuild_pending'")
+        rollup_queue.clear_durable_cache(succeeded)
         return
+    from . import rollup_queue
     with write_txn(conn):
         # A full rebuild also covered the queued days.
         conn.execute("DELETE FROM meta WHERE key IN "
                      "('daily_summary_rebuild_pending', ?)", (ROLLUP_DAYS_KEY,))
+    rollup_queue.clear_durable_cache()
     logger.warning("daily rollups rebuilt in %.0f s", time.monotonic() - started)
 
 

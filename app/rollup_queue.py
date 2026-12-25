@@ -58,11 +58,54 @@ MAX_ATTEMPTS = 3
 _lock = threading.Lock()
 _pending: set[str] = set()
 _durable: set[str] = set()
-_durable_gen: int = -1
+_state_gen: int = -1
 _failures: dict[str, int] = {}
 _thread: threading.Thread | None = None
 _last_started: float | None = None
 _wake = threading.Event()
+
+
+def _sync_generation_locked(gen: int) -> bool:
+    """Reset all per-DB in-memory state when the DB handle swaps.
+
+    Caller must hold _lock. Mutates collections in place so test hooks on
+    _pending preserve object identity within a single DB generation.
+    """
+    global _state_gen, _last_started
+    if _state_gen == gen:
+        return False
+    _state_gen = gen
+    _pending.clear()
+    _durable.clear()
+    _failures.clear()
+    _last_started = None
+    return True
+
+
+def clear_durable_cache(days: set[str] | None = None) -> None:
+    """Drop cached durable-day entries when external code (e.g. startup backfill)
+    deletes or narrows meta[ROLLUP_DAYS_KEY]."""
+    with _lock:
+        if days is None:
+            _durable.clear()
+        else:
+            _durable.difference_update(days)
+
+
+def _clear_durable_days(days: set[str]) -> None:
+    """Remove already-rolled days from meta[ROLLUP_DAYS_KEY] when present."""
+    with db.WRITE_LOCK:
+        with db.write_txn() as conn:
+            queued = db.queued_rollup_days(conn)
+            left = queued - days
+            if left != queued:
+                if left:
+                    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                                 (db.ROLLUP_DAYS_KEY, json.dumps(sorted(left))))
+                else:
+                    conn.execute("DELETE FROM meta WHERE key=?", (db.ROLLUP_DAYS_KEY,))
+        with _lock:
+            _durable.difference_update(days)
 
 
 def _roll_day(day: str) -> None:
@@ -99,34 +142,31 @@ def request(days) -> None:
         from .aggregator import trigger_eager_rebuild
         from .summarizer import summarize_days
         summarize_days(sorted(days))
+        _clear_durable_days(days)
         trigger_eager_rebuild()
         return
-    # Pending first, then durable: _unqueue reads _pending inside its write
-    # transaction, so it either sees these days or runs before this write.
-    global _durable_gen
+    # Check cached durability under _lock first; if already durable, enqueue
+    # into _pending inside the same critical section so _unqueue cannot drop
+    # these days from meta. Otherwise persist durably BEFORE mutating _pending
+    # or starting the worker, so a failed durable write never runs a volatile
+    # un-persisted rollup.
     with _lock:
-        _pending.update(days)
-        gen = db.generation()
-        if _durable_gen != gen:
-            _durable.clear()
-            _durable_gen = gen
+        _sync_generation_locked(db.generation())
         already_durable = days <= _durable
-    try:
-        if not already_durable:
-            # Hold WRITE_LOCK across commit and _durable update (matching
-            # _unqueue's WRITE_LOCK -> _lock order) so _unqueue cannot remove
-            # days from meta between commit and _durable.update(days).
-            with db.WRITE_LOCK:
-                with db.write_txn() as conn:
-                    db.queue_rollup_days(conn, days)
-                with _lock:
-                    gen_now = db.generation()
-                    if _durable_gen != gen_now:
-                        _durable.clear()
-                        _durable_gen = gen_now
-                    _durable.update(days)
-    finally:
-        _ensure_worker()  # also when the durable write failed
+        if already_durable:
+            _pending.update(days)
+    if not already_durable:
+        # Hold WRITE_LOCK across commit and _durable/_pending update (matching
+        # _unqueue's WRITE_LOCK -> _lock order) so _unqueue cannot remove
+        # days from meta between commit and _pending.update(days).
+        with db.WRITE_LOCK:
+            with db.write_txn() as conn:
+                db.queue_rollup_days(conn, days)
+            with _lock:
+                _sync_generation_locked(db.generation())
+                _durable.update(days)
+                _pending.update(days)
+    _ensure_worker()
 
 
 def _ensure_worker() -> None:
@@ -141,6 +181,7 @@ def _ensure_worker() -> None:
 
 def _wait_interval() -> None:
     with _lock:
+        _sync_generation_locked(db.generation())
         last = _last_started
     if last is not None:
         delay = last + ROLLUP_MIN_INTERVAL_S - time.monotonic()
@@ -156,6 +197,8 @@ def _run() -> None:
         while True:
             _wait_interval()
             with _lock:
+                run_gen = db.generation()
+                _sync_generation_locked(run_gen)
                 if db.shutting_down() or not _pending:
                     if _thread is me:
                         _thread = None
@@ -170,17 +213,21 @@ def _run() -> None:
                 done = set()
             if db.shutting_down():
                 return  # the days not done stay listed for the startup re-roll
-            _retry_or_give_up(set(days) - done, done)
+            _retry_or_give_up(set(days) - done, done, run_gen)
             if done:
-                _unqueue(sorted(done))
+                _unqueue(sorted(done), run_gen)
     finally:
         with _lock:
             if _thread is me:
                 _thread = None
 
 
-def _retry_or_give_up(failed: set[str], done: set[str]) -> None:
+def _retry_or_give_up(failed: set[str], done: set[str], run_gen: int | None = None) -> None:
     with _lock:
+        cur_gen = db.generation()
+        if run_gen is not None and cur_gen != run_gen:
+            _sync_generation_locked(cur_gen)
+            return
         for day in done:
             _failures.pop(day, None)
         for day in failed:
@@ -194,13 +241,18 @@ def _retry_or_give_up(failed: set[str], done: set[str]) -> None:
             _pending.add(day)
 
 
-def _unqueue(days: list[str]) -> None:
+def _unqueue(days: list[str], run_gen: int | None = None) -> None:
     """Drop rolled days from the durable list, except days requested again."""
     try:
         with db.background_write() as conn:
             if conn is None:
                 return  # shutdown: the startup re-roll covers them
+            if run_gen is not None and db.generation() != run_gen:
+                return
             with _lock:
+                if run_gen is not None and db.generation() != run_gen:
+                    _sync_generation_locked(db.generation())
+                    return
                 done = set(days) - _pending
                 _durable.difference_update(done)
             queued = db.queued_rollup_days(conn)

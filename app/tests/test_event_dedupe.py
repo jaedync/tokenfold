@@ -623,8 +623,9 @@ class MeridianPiAccountingTest(TempDBTestCase):
                 self.assertLogs('tokenfold.main', level='ERROR') as logs:
             main._backfill_if_needed()
         self.assertIn(self.days[0], '\n'.join(logs.output))
-        self.assertEqual(self.conn.execute(
-            "SELECT value FROM meta WHERE key='daily_summary_rebuild_pending'").fetchone()[0], '1')
+        self.assertIsNone(self.conn.execute(
+            "SELECT value FROM meta WHERE key='daily_summary_rebuild_pending'").fetchone())
+        self.assertEqual(db.queued_rollup_days(self.conn), {self.days[0]})
         # The day after the failure was still rebuilt; the failed day was not.
         self.assertEqual({r[0] for r in self.conn.execute('SELECT DISTINCT day FROM daily_summary')},
                          {self.days[1]})

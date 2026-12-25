@@ -21,7 +21,7 @@ from .cost_windows import (compute_window_cost, compute_window_cost_by_model,
 from .db import read_conn
 from .event_dedupe import counts_as_activity
 from .usage_buckets import normalize_usage_buckets
-from .quota_freshness import quota_window_valid
+from .quota_freshness import quota_window_state, quota_window_valid
 # Imported by name (not module-qualified) so tests can patch
 # app.api._bucket_window_start for this route alone.
 from .usage_pace import FIVE_HOUR_S, WEEK_S, tight_epoch, usage_pace
@@ -133,13 +133,32 @@ def _bucket_pace(key, pct, resets_at, now, conn=None, observed=None, source=None
     return usage_pace(pct, resets_epoch, window_s, now, window_start_epoch=start)
 
 
+def _resolve_observed_epoch(observed_at_epoch, updated_at):
+    if _valid_epoch(observed_at_epoch):
+        return observed_at_epoch
+    if updated_at:
+        try:
+            parsed = datetime.fromisoformat(
+                updated_at.replace("Z", "+00:00")
+            ).timestamp()
+            if _valid_epoch(parsed):
+                return parsed
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
 def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
                     now=None, conn=None, start_cache=None):
     """Shared quota-only shape for first paint and enriched responses.
 
     conn (optional) lets pace measure from a granted reset; see _bucket_pace.
+    Every bucket carries one canonical window_valid / window_state derived from
+    quota_window_state so expired percentages are never paired with omitted
+    window blocks.
     """
     now = time.time() if now is None else now
+    observed = _resolve_observed_epoch(observed_at_epoch, updated_at)
     extra = usage.get("extra_usage") or {}
 
     # Normalize ONCE (limits[] primary, legacy dicts fallback):
@@ -154,31 +173,46 @@ def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
     five_hour = by_key.get("five_hour") or {}
 
     buckets = []
+    bucket_by_key = {}
     for b in normalized:
         resets_at = _scrub_to_minute_or_none(b["resets_at"])
-        buckets.append({
+        resets_epoch = _iso_to_epoch(b["resets_at"])
+        duration = FIVE_HOUR_S if b["key"] == "five_hour" else WEEK_S
+        state = quota_window_state(observed, now, resets_epoch, duration)
+        valid = state == "valid"
+        pct = b["utilization"] if state in ("valid", "stale") else None
+        pace = (_bucket_pace(b["key"], pct, resets_at, now,
+                             conn, observed, source, start_cache=start_cache)
+                if valid else None)
+        entry = {
             "key": b["key"],
             "label": b["label"],
-            "pct": b["utilization"],
+            "pct": pct,
             "resets_at": resets_at,
-            # One pace rule (app/usage_pace.py) for every gauge.
-            "pace": _bucket_pace(b["key"], b["utilization"], resets_at, now,
-                                 conn, observed_at_epoch
-                                 if _valid_epoch(observed_at_epoch) else None,
-                                 source, start_cache=start_cache),
-        })
-    pace_by_key = {b["key"]: b["pace"] for b in buckets}
+            "window_valid": valid,
+            "window_state": state,
+            # One pace rule (app/usage_pace.py) for every valid gauge.
+            "pace": pace,
+        }
+        buckets.append(entry)
+        bucket_by_key[b["key"]] = entry
 
+    sd_entry = bucket_by_key.get("seven_day")
+    fh_entry = bucket_by_key.get("five_hour")
     oauth = {
-        "weekly_pct": seven_day.get("utilization", 0),
+        "weekly_pct": sd_entry["pct"] if sd_entry is not None else 0,
         "weekly_resets_at":
             _scrub_to_minute_or_none(seven_day.get("resets_at")) or "",
-        "five_hour_pct": five_hour.get("utilization", 0),
+        "weekly_window_valid": sd_entry["window_valid"] if sd_entry is not None else False,
+        "weekly_window_state": sd_entry["window_state"] if sd_entry is not None else "invalid",
+        "five_hour_pct": fh_entry["pct"] if fh_entry is not None else 0,
         "five_hour_resets_at":
             _scrub_to_minute_or_none(five_hour.get("resets_at")) or "",
+        "five_hour_window_valid": fh_entry["window_valid"] if fh_entry is not None else False,
+        "five_hour_window_state": fh_entry["window_state"] if fh_entry is not None else "invalid",
         "buckets": buckets,
-        "weekly_pace": pace_by_key.get("seven_day"),
-        "five_hour_pace": pace_by_key.get("five_hour"),
+        "weekly_pace": sd_entry["pace"] if sd_entry is not None else None,
+        "five_hour_pace": fh_entry["pace"] if fh_entry is not None else None,
         "extra_usage": {
             "enabled": extra.get("is_enabled", False),
             "monthly_limit_cents": extra.get("monthly_limit"),
@@ -189,16 +223,8 @@ def _oauth_snapshot(usage, updated_at, source=None, observed_at_epoch=None,
     }
     if source:
         oauth["source"] = source
-    if updated_at:
-        try:
-            oauth["updated_at_epoch"] = datetime.fromisoformat(
-                updated_at.replace("Z", "+00:00")
-            ).timestamp()
-        except (ValueError, TypeError):
-            pass
-
-    if _valid_epoch(observed_at_epoch):
-        oauth["updated_at_epoch"] = observed_at_epoch
+    if observed is not None:
+        oauth["updated_at_epoch"] = observed
     return oauth, by_key
 
 
@@ -223,7 +249,7 @@ def rate_limit_snapshots(scope: Optional[str] = Query(default=None)):
                     stored = json.loads(row["value"])
                     budget["oauth"], _ = _oauth_snapshot(
                         stored.get("data", {}), stored.get("updated_at", ""), stored.get("source"),
-                        stored.get("observed_at_epoch"), conn=conn)
+                        stored.get("observed_at_epoch"), now=time.time(), conn=conn)
                 except (ValueError, KeyError, TypeError):
                     pass
         return JSONResponse(content={"weekly_budget": budget})
@@ -368,6 +394,7 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
                     seven_day = by_key.get("seven_day") or {}
                     five_hour = by_key.get("five_hour") or {}
                     buckets = oauth_block["buckets"]
+                    valid_by_key = {b["key"]: b["window_valid"] for b in buckets}
 
                     def _window_start(bkey, resets_epoch, window_s):
                         floored_reset = (resets_epoch // 60) * 60.0
@@ -403,7 +430,11 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
                             for key in present:
                                 reset = _iso_to_epoch((by_key.get(key) or {}).get("resets_at"))
                                 duration = 5 * 3600 if key == "five_hour" else 7 * 86400
-                                if quota_window_valid(observed, now, reset, (reset or 0) - duration):
+                                is_valid = valid_by_key.get(
+                                    key,
+                                    quota_window_valid(observed, now, reset, (reset or 0) - duration),
+                                )
+                                if is_valid:
                                     trends[key] = bucket_trend(conn, key, observed,
                                                                source=history_source)
                                     pace = next((b["pace"] for b in buckets
@@ -421,8 +452,7 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
                     try:
                         weekly_resets_epoch = _iso_to_epoch(
                             seven_day.get("resets_at"))
-                        if quota_window_valid(observed, now, weekly_resets_epoch,
-                                              (weekly_resets_epoch or 0) - 7 * 86400):
+                        if valid_by_key.get("seven_day"):
                             lw_start = _window_start("seven_day", weekly_resets_epoch, 7 * 86400)
                             lw_raw_cost = sum(_window_cost_by_model(lw_start, observed).values())
                             if _raw_claude_costs is not None:
@@ -443,8 +473,7 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
                     try:
                         fh_resets_epoch = _iso_to_epoch(
                             five_hour.get("resets_at"))
-                        if quota_window_valid(observed, now, fh_resets_epoch,
-                                              (fh_resets_epoch or 0) - 5 * 3600):
+                        if valid_by_key.get("five_hour"):
                             fh_start = _window_start("five_hour", fh_resets_epoch, 5 * 3600)
                             fh_raw_cost = sum(_window_cost_by_model(fh_start, observed).values())
                             oauth_block["five_hour_window"] = {
@@ -463,10 +492,9 @@ def _attach_quota_blocks(weekly_budget, effective, pred, conn, now, lean,
                         if not bkt_key.startswith("scoped:"):
                             continue
                         try:
-                            sb_resets_epoch = _iso_to_epoch(by_key[bkt_key].get("resets_at"))
-                            if not quota_window_valid(observed, now, sb_resets_epoch,
-                                                      (sb_resets_epoch or 0) - 7 * 86400):
+                            if not bkt.get("window_valid"):
                                 continue
+                            sb_resets_epoch = _iso_to_epoch(by_key[bkt_key].get("resets_at"))
                             sb_start = _window_start(bkt_key, sb_resets_epoch, 7 * 86400)
                             family = bkt_key.split(":", 1)[1].split("_")[0].lower()
                             if not family:

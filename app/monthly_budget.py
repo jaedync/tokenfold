@@ -188,13 +188,13 @@ def monthly_budget_block(conn: sqlite3.Connection,
     """
     now = time.time() if now is None else now
 
-    from .extra_usage import (latest_meter, meter_anchor, meter_is_fresh,
-                              remembered_limit_usd)
-    meter = latest_meter(conn)
-    use_meter = meter_is_fresh(meter, now)
-    anchor = None if use_meter else meter_anchor(conn, meter, now)
+    from .extra_usage import resolve_enterprise_month_state
+    state = resolve_enterprise_month_state(conn, now)
+    meter = state.meter
+    use_meter = state.fresh
+    anchor = state.anchored
 
-    budget = remembered_limit_usd(conn, now)
+    budget = state.remembered_limit_usd
     budget_from_meter = budget is not None
     if budget is None:
         budget = get_budget(conn)

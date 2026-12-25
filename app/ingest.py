@@ -491,6 +491,8 @@ def ingest(req: IngestRequest):
                 tool_rows.append(tuple(t[c] for c in TOOL_COLS))
 
     # Batch insert — one serialized write transaction (see db.write_txn).
+    day_idx = EVENT_COLS.index("day")
+    accepted_days: set[str] = set()
     with write_txn() as conn:
         # Checked inside the write lock, before this batch's rows land.
         first_reply = sessions_without_reply(conn, reply_sessions)
@@ -500,6 +502,8 @@ def ingest(req: IngestRequest):
                 cur.execute(_EVENT_SQL, erow)
                 if cur.rowcount > 0:
                     accepted += 1
+                    if erow[day_idx]:
+                        accepted_days.add(erow[day_idx])
                 else:
                     duplicates += 1
             except sqlite3.IntegrityError:
@@ -528,6 +532,8 @@ def ingest(req: IngestRequest):
             "VALUES(?, ?, ?, ?, ?, ?)",
             (req.machine, req.project_dir, req.session_file, new_line_num, last_ts, now),
         )
+        if accepted_days:
+            queue_rollup_days(conn, accepted_days)
 
     # Recompute the summary for EVERY day this batch touched — a newly
     # connected machine pushes months of historical transcripts, and only
@@ -542,24 +548,25 @@ def ingest(req: IngestRequest):
             invalidate_closed_chips_cache()
         if accepted == 0:
             touched_days = set()
+        touched_days.update(marked_days)
         try:
             if accepted > 0:
                 touched_days.update(matching_pi_days(get_conn(), message_ids))
                 touched_days.update(request_days(get_conn(), request_ids))
                 # A session counts from its first reply, on all of its days.
                 touched_days.update(session_days(get_conn(), first_reply))
-            touched_days.update(marked_days)
             # Coalesced: one re-roll per interval for all batches (rollup_queue).
             rollup_queue.request(touched_days | {today})
         except Exception:
             # The events above are already durable — a rebuild failure must
             # not 500 this request (the client would retry, dedupe to
-            # accepted=0, and never re-roll these days). The rollup
-            # self-heals on the next batch or hourly sweep.
+            # accepted=0, and never re-roll these days). Persist all known
+            # touched days durably for startup recovery.
             logger.exception(
                 "post-ingest summary rebuild failed (days=%s) — events "
-                "stored, rollup will self-heal on next batch/sweep",
+                "stored, queuing days durably for recovery",
                 sorted(touched_days))
+            _persist_rollup_days_best_effort(touched_days | {today})
 
     return IngestResponse(
         accepted=accepted,
@@ -706,9 +713,23 @@ def _pi_event_row(event, machine: str, project_dir: str, session_file: str,
     return row, tools
 
 
+def _persist_rollup_days_best_effort(days: set[str]) -> None:
+    """Persist pending rollup days without letting a fallback DB error 500 durable ingest."""
+    clean = {d for d in days if d}
+    if not clean:
+        return
+    try:
+        with write_txn() as conn:
+            queue_rollup_days(conn, clean)
+    except Exception:
+        logger.exception("durable rollup fallback write failed (days=%s)", sorted(clean))
+
+
 def _store_pi_rows(req: PiIngestRequest, event_rows: list[tuple],
                    tool_rows: list[tuple]) -> tuple[int, int]:
     accepted = duplicates = 0
+    day_idx = PI_EVENT_COLS.index("day")
+    accepted_days: set[str] = set()
     with write_txn() as conn:
         cur = conn.cursor()
         # Rows inserted below get larger rowids: the copy check runs on them.
@@ -719,8 +740,12 @@ def _store_pi_rows(req: PiIngestRequest, event_rows: list[tuple],
         for values in event_rows:
             try:
                 cur.execute(_PI_EVENT_SQL, values)
-                accepted += int(cur.rowcount > 0)
-                duplicates += int(cur.rowcount <= 0)
+                if cur.rowcount > 0:
+                    accepted += 1
+                    if values[day_idx]:
+                        accepted_days.add(values[day_idx])
+                else:
+                    duplicates += 1
             except sqlite3.IntegrityError:
                 duplicates += 1
         for values in tool_rows:
@@ -739,6 +764,8 @@ def _store_pi_rows(req: PiIngestRequest, event_rows: list[tuple],
             (cursor_machine, req.project_dir, req.session_file,
              req.cursor.last_line_num + len(req.events), last_ts, now),
         )
+        if accepted_days:
+            queue_rollup_days(conn, accepted_days)
     return accepted, duplicates
 
 
@@ -766,16 +793,17 @@ def ingest_pi(req: PiIngestRequest):
         today = datetime.now(TZ).strftime("%Y-%m-%d")
         if accepted == 0:
             touched_days = set()
+        touched_days.update(marked_days)
         try:
             # The shadow can land on the prior local day across midnight.
             # Query failures, like rollup failures, must not 500 durable ingest.
             if accepted > 0:
                 touched_days.update(matching_claude_days(
                     get_conn(), anthropic_message_ids))
-            touched_days.update(marked_days)
             rollup_queue.request(touched_days | {today})
         except Exception:
             logger.exception("post-Pi-ingest summary rebuild failed; events are durable")
+            _persist_rollup_days_best_effort(touched_days | {today})
     return IngestResponse(
         accepted=accepted,
         duplicates=duplicates,
@@ -818,6 +846,8 @@ def ingest_antigravity(req: AntigravityIngestRequest):
             if conn.execute(_AGY_EVENT_SQL, row).rowcount:
                 accepted += 1
                 days.add(row[3])
+        if days:
+            queue_rollup_days(conn, days)
 
     if days:
         # Coalesced like /api/ingest and /api/ingest/pi: one worker re-rolls
@@ -829,8 +859,7 @@ def ingest_antigravity(req: AntigravityIngestRequest):
         except Exception:
             # Events are durable. Keep historical days for the startup retry.
             logger.exception("Antigravity summary rebuild failed")
-            with write_txn() as conn:
-                queue_rollup_days(conn, days)
+            _persist_rollup_days_best_effort(days | {today})
     return AntigravityIngestResponse(accepted=accepted, duplicates=len(rows) - accepted)
 
 
@@ -1010,12 +1039,16 @@ def _store_usage_sync(body: dict) -> dict:
         return {"status": "ignored_no_limits", "updated_at": None,
                 "captured_extra_usage": captured}
 
+    # Enterprise-locked instances never persist personal OAuth quota snapshots
+    # or history (matching /api/usage/claude and all personal OAuth reads).
+    import sys
+    if sys.modules["app.config"].LOCKED_SCOPE == "enterprise":
+        return {"status": "ignored_locked_scope", "updated_at": None}
+
     # Preserve legacy enterprise permissions, but never let receipt-stamped
     # personal sources overwrite a managed provider observation or its history.
-    import sys
     from .claude_usage import store_snapshot
-    now = store_snapshot(usage, time.time(), "client", history=(
-        sys.modules["app.config"].LOCKED_SCOPE != "enterprise"))
+    now = store_snapshot(usage, time.time(), "client", history=True)
     if now is None:
         return {"status": "ignored_managed_source", "updated_at": None}
 

@@ -4,8 +4,10 @@ After Meridian takes ownership, legacy sources may represent another account;
 returning to them requires an explicit migration, never an age-based fallback.
 """
 import json
+import sys
 import time
 from datetime import datetime, timezone
+from enum import Enum
 
 from fastapi import HTTPException, Request
 
@@ -13,6 +15,13 @@ from .db import write_txn
 from .quota_freshness import MAX_CLOCK_SKEW_S, MAX_OBSERVATION_AGE_S
 
 MANAGED_SOURCE = "meridian-oauth"
+
+
+class OwnershipState(str, Enum):
+    ABSENT = "absent"
+    LEGACY_OWNED = "legacy_owned"
+    MANAGED_OWNED = "managed_owned"
+    ENTERPRISE_LOCKED = "enterprise_locked"
 
 
 async def parse_claude_usage(request: Request):
@@ -37,16 +46,70 @@ def _stored(conn):
         return {}
 
 
+def _is_enterprise_locked():
+    import app.config as _cfg
+    cfg = sys.modules.get("app.config", _cfg)
+    return cfg.LOCKED_SCOPE == "enterprise"
+
+
+def ownership_state(conn, *, check_lock=True) -> OwnershipState:
+    if check_lock and _is_enterprise_locked():
+        return OwnershipState.ENTERPRISE_LOCKED
+    previous = _stored(conn)
+    if not previous:
+        return OwnershipState.ABSENT
+    if previous.get("source") == MANAGED_SOURCE:
+        return OwnershipState.MANAGED_OWNED
+    return OwnershipState.LEGACY_OWNED
+
+
 def managed_source_owns_usage(conn):
-    return _stored(conn).get("source") == MANAGED_SOURCE
+    return ownership_state(conn, check_lock=False) is OwnershipState.MANAGED_OWNED
+
+
+def _prior_epoch(previous):
+    prior = previous.get("observed_at_epoch")
+    if isinstance(prior, (float, int)) and not isinstance(prior, bool):
+        return float(prior)
+    updated_at = previous.get("updated_at")
+    if isinstance(updated_at, str) and updated_at:
+        try:
+            return datetime.fromisoformat(updated_at.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _managed_update_allowed(previous, observed, original) -> bool:
+    prior = _prior_epoch(previous)
+    if prior is not None and observed <= prior:
+        return False
+    prior_original = previous.get("original_observed_at_epoch", prior)
+    if not isinstance(prior_original, (float, int)) or isinstance(prior_original, bool):
+        return True
+    # Exact replay of any prior sample (including a skew-clamped one) cannot rejuvenate it.
+    if original == prior_original:
+        return False
+    prior_clamped = prior is not None and prior_original > prior
+    new_clamped = original > observed
+    # A future-skewed sample clamps observed to receipt time; it must not lock
+    # out subsequent healthy (unclamped) polls whose observed > prior.
+    if prior_clamped and not new_clamped:
+        return True
+    return original > prior_original
 
 
 def store_snapshot(usage, observed, source, *, metadata=None, history=True):
     """Compare and write snapshot + history under the existing writer lock.
 
-    Legacy sources have no reliable observation clock, so once managed they
-    cannot even append history (which would corrupt reset/trend inference).
+    Single ownership gateway for meta.oauth_usage:
+    - Refuses all writes when LOCKED_SCOPE == 'enterprise'.
+    - Once managed, legacy sources cannot overwrite snapshot or append history.
+    - Legacy-to-legacy updates enforce timestamp monotonicity.
+    - First managed sample transfers ownership regardless of legacy receipt stamps.
     """
+    if _is_enterprise_locked():
+        return None
     from .limit_readings import record_limit_readings
     updated_at = datetime.fromtimestamp(observed, timezone.utc).isoformat()
     with write_txn() as conn:
@@ -54,17 +117,22 @@ def store_snapshot(usage, observed, source, *, metadata=None, history=True):
         # Nested writers already own a transaction through write_txn.
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
+        if _is_enterprise_locked():
+            return None
         previous = _stored(conn)
-        if previous.get("source") == MANAGED_SOURCE:
+        state = (OwnershipState.ABSENT if not previous else
+                 OwnershipState.MANAGED_OWNED if previous.get("source") == MANAGED_SOURCE
+                 else OwnershipState.LEGACY_OWNED)
+        if state is OwnershipState.MANAGED_OWNED:
             if source != MANAGED_SOURCE:
                 return None
-            prior = previous.get("observed_at_epoch")
-            if isinstance(prior, (float, int)) and observed <= prior:
-                return None
             original = (metadata or {}).get("original_observed_at_epoch", observed)
-            prior_original = previous.get("original_observed_at_epoch", prior)
-            if isinstance(prior_original, (float, int)) and original <= prior_original:
-                return None  # replaying a skew-clamped sample cannot rejuvenate it
+            if not _managed_update_allowed(previous, observed, original):
+                return None
+        elif state is OwnershipState.LEGACY_OWNED and source != MANAGED_SOURCE:
+            prior = _prior_epoch(previous)
+            if prior is not None and observed <= prior:
+                return None
         # First Meridian sample transfers ownership: legacy receipt stamps
         # are not comparable observations and must not starve the transfer.
         stored = {"data": usage, "updated_at": updated_at, "source": source,
@@ -78,8 +146,7 @@ def store_snapshot(usage, observed, source, *, metadata=None, history=True):
 
 
 def store_claude_usage(req):
-    import app.config as cfg
-    if cfg.LOCKED_SCOPE == "enterprise":
+    if _is_enterprise_locked():
         raise HTTPException(status_code=403, detail="personal quota is outside locked scope")
     now = time.time()
     original = req.observed_at_epoch

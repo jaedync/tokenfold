@@ -81,10 +81,20 @@ def month_points(conn, month_start, month_label, budget_usd, now):
     """[[t, pct_of_budget], ...] for this month, oldest first (<= 400)."""
     if not budget_usd or budget_usd <= 0:
         return []
-    readings = (_meter_readings(conn, month_start, now)
-                or _manual_readings(conn, month_label, now))
+    from .extra_usage import current_cycle_readings
+    readings = current_cycle_readings(conn, month_start, now)
+    if not readings:
+        # Only fall back to manual billing_readings when the month has no
+        # meter rows at all (not while waiting on a pre-rollover carry-over).
+        has_meter = conn.execute(
+            "SELECT 1 FROM extra_usage_readings "
+            "WHERE fetched_epoch >= ? AND fetched_epoch <= ? LIMIT 1",
+            (month_start, now),
+        ).fetchone()
+        if not has_meter:
+            readings = _current_cycle(_manual_readings(conn, month_label, now))
     points = [[_floor(t), round(usd / budget_usd * 100, 4)]
-              for t, usd in _current_cycle(readings)]
+              for t, usd in readings]
     return downsample(points, MAX_POINTS)
 
 

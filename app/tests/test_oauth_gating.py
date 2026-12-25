@@ -331,7 +331,7 @@ class HAUnlockedPersonalScopeTest(TempDBTestCase):
 # B2 — /api/rate-limits oauth.buckets (normalized from limits[] + legacy)
 # ---------------------------------------------------------------------------
 
-def _seed_usage_payload(conn, usage, updated_at="2026-07-01T12:00:00+00:00"):
+def _seed_usage_payload(conn, usage, updated_at="2026-07-02T03:01:00+00:00"):
     """Seed meta.oauth_usage with an arbitrary usage dict."""
     payload = {"data": usage, "updated_at": updated_at}
     conn.execute(
@@ -339,6 +339,9 @@ def _seed_usage_payload(conn, usage, updated_at="2026-07-01T12:00:00+00:00"):
         ("oauth_usage", json.dumps(payload)),
     )
     conn.commit()
+
+
+_FIXTURE_NOW = 1782961500.0  # 2026-07-02T03:05:00+00:00 (inside both 5h and 7d fixture windows)
 
 
 def _seed_live_fixture(conn):
@@ -358,7 +361,8 @@ class RateLimitsBucketsTest(TempDBTestCase):
 
     def _get_oauth(self):
         c = self.client()
-        body = c.get("/api/rate-limits?scope=personal").json()
+        with patch("app.api.time.time", return_value=_FIXTURE_NOW):
+            body = c.get("/api/rate-limits?scope=personal").json()
         wb = body.get("weekly_budget", {})
         self.assertIn("oauth", wb, "personal scope must return oauth block")
         return wb["oauth"]
@@ -477,7 +481,8 @@ class GaugesFromLimitsOnlyTest(TempDBTestCase):
         resets_iso = "2026-07-02T08:00:00+00:00"
         self._seed_limits_only(resets_iso)
         c = self.client()
-        body = c.get("/api/rate-limits?scope=personal").json()
+        with patch("app.api.time.time", return_value=_FIXTURE_NOW):
+            body = c.get("/api/rate-limits?scope=personal").json()
         oauth = body["weekly_budget"]["oauth"]
         self.assertEqual(oauth["five_hour_pct"], 42.0)
         self.assertEqual(oauth["weekly_pct"], 17.0)

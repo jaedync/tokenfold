@@ -184,18 +184,16 @@ def month_window(block, now):
         "reaches_100_epoch": _month_reaches_100(block, now),
         "elapsed_fraction": block["elapsed_fraction"],
     }
-    # A fresh meter reading is the observation; an estimate is live events.
-    observed = block.get("meter_updated_epoch") if block.get(
-        "source") == "meter" else now
-    w = _window(
+    # Meter-backed modes report the meter's own observation time and staleness;
+    # the live event estimate is computed at now.
+    observed = (block.get("meter_updated_epoch")
+                if block.get("source") in ("meter", "meter_anchored") else now)
+    return _window(
         id_="claude:month", provider="claude", key="month",
         label="Claude · Monthly budget", kind="month", window_s=end - start,
         pct=pct, resets_at=end, window_start=start, observed=observed,
         now=now, pace=pace, usd_spent=spent, per_point=budget / 100,
         left=max(0.0, budget - spent))
-    # Month staleness is the meter's age, not the quota poll's: the event
-    # estimate is always current.
-    return {**w, "stale": False}
 
 
 def budget_block(block):

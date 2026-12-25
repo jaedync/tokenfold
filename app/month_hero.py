@@ -63,15 +63,22 @@ def month_hero_block(month_cost, meter: Optional[dict]) -> dict:
         used = _finite(anchored.get("used_usd"))
 
     if used is None:
-        # No authoritative figure available: the estimate is all we have.
+        # No authoritative figure available: the estimate is all we have, but
+        # retain any remembered org meter limit so hero and budget agree.
+        limit = (_finite(meter.get("remembered_limit_usd"))
+                 if isinstance(meter, dict) else None)
+        if limit is not None and limit <= 0:
+            limit = None
+        remaining = round(max(0.0, limit - measured), 2) if limit is not None else None
+        utilization = round(measured / limit * 100.0, 2) if limit is not None else None
         return {
             "value": round(measured, 2),
             "source": "estimate",
             "measured_usd": round(measured, 2),
             "unaccounted_usd": None,
-            "limit_usd": None,
-            "remaining_usd": None,
-            "utilization": None,
+            "limit_usd": round(limit, 2) if limit is not None else None,
+            "remaining_usd": remaining,
+            "utilization": utilization,
         }
 
     # A limit of 0 (or a missing/garbage one) is not a usable denominator;
