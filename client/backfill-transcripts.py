@@ -55,10 +55,22 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def validate_server_url(url: str) -> str:
     """Require HTTPS, or plaintext HTTP strictly on loopback, with no userinfo/query/fragment."""
     cleaned = (url or "").strip().rstrip("/")
-    parsed = urlsplit(cleaned)
     if (
         not cleaned
-        or not parsed.hostname
+        or "?" in cleaned
+        or "#" in cleaned
+        or any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned)
+    ):
+        raise ValueError(
+            "Invalid TOKENFOLD_URL: require https:// or loopback http:// without credentials, query, or fragment"
+        )
+    parsed = urlsplit(cleaned)
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("Invalid TOKENFOLD_URL: malformed port") from None
+    if (
+        not parsed.hostname
         or parsed.username is not None
         or parsed.query
         or parsed.fragment

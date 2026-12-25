@@ -9,7 +9,6 @@ Entity: light.orbb (IKEA ZHA bulb, supports xy + color_temp modes).
 """
 
 import asyncio
-import hmac
 import logging
 import time
 
@@ -19,7 +18,7 @@ from fastapi.security import HTTPBasicCredentials
 from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError
 
 from . import config
-from .auth import _basic, check_dashboard_basic_auth
+from .auth import _basic, check_dashboard_basic_auth, ct_equal
 from .config import (
     ORBB_ENTITY,
     ORBB_IDLE_BRIGHTNESS,
@@ -143,8 +142,8 @@ def _check_light_read_auth(
     if _check_read_auth(authorization):
         return True
     ingest, read = config.STATS_API_KEY, config.READ_API_KEY
-    ok_ingest = bool(ingest) and hmac.compare_digest(x_api_key, ingest)
-    ok_read = bool(read) and hmac.compare_digest(x_api_key, read)
+    ok_ingest = bool(ingest) and ct_equal(x_api_key, ingest)
+    ok_read = bool(read) and ct_equal(x_api_key, read)
     if ok_ingest or ok_read:
         return True
     return check_dashboard_basic_auth(credentials)

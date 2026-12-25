@@ -5,7 +5,6 @@ data), so notifications show "Response complete" without cost or model info.
 """
 
 import asyncio
-import hmac
 import logging
 import re
 import secrets
@@ -19,6 +18,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError, field_validator
 
 from . import agent_events, agent_state, config
+from .auth import ct_equal
 from .config import (
     AGENT_PRESENCE_DAMPING_S,
     NOTIFY_TOKEN,
@@ -124,8 +124,8 @@ def _check_auth(authorization: str | None) -> bool:
     ingest = config.STATS_API_KEY
     # Constant-time compare both keys; keep fail-closed guards so an empty
     # configured token can never match an empty/absent bearer token.
-    ok_notify = bool(_notify_token) and hmac.compare_digest(token or "", _notify_token or "")
-    ok_ingest = bool(ingest) and hmac.compare_digest(token or "", ingest or "")
+    ok_notify = bool(_notify_token) and ct_equal(token or "", _notify_token or "")
+    ok_ingest = bool(ingest) and ct_equal(token or "", ingest or "")
     return ok_notify or ok_ingest
 
 
@@ -143,13 +143,13 @@ def _check_read_auth(authorization: str | None) -> bool:
     read_tok = config.AGENT_STATE_READ_TOKEN
     ha_read = config.READ_API_KEY
     ingest = config.STATS_API_KEY
-    ok_read = bool(read_tok) and hmac.compare_digest(token or "", read_tok or "")
-    ok_ha_read = bool(ha_read) and hmac.compare_digest(token or "", ha_read or "")
-    ok_ingest = bool(ingest) and hmac.compare_digest(token or "", ingest or "")
+    ok_read = bool(read_tok) and ct_equal(token or "", read_tok or "")
+    ok_ha_read = bool(ha_read) and ct_equal(token or "", ha_read or "")
+    ok_ingest = bool(ingest) and ct_equal(token or "", ingest or "")
     ok_legacy_notify = (
         (not read_tok)
         and bool(_notify_token)
-        and hmac.compare_digest(token or "", _notify_token or "")
+        and ct_equal(token or "", _notify_token or "")
     )
     return ok_read or ok_ha_read or ok_ingest or ok_legacy_notify
 

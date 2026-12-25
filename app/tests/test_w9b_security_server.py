@@ -492,6 +492,16 @@ class TF03TokenSeparationTest(unittest.TestCase):
                 self.assertEqual(c.post("/api/notify", json={"title": "x"}, headers=hdr).status_code, 401)
                 self.assertEqual(c.post("/api/light", json={"state": "working"}, headers=hdr).status_code, 401)
 
+    def test_non_ascii_headers_return_false_not_type_error(self):
+        from fastapi.security import HTTPBasicCredentials
+        import app.auth as auth
+        with mock.patch.object(config, "DASHBOARD_PASSWORD", "secret"), \
+             mock.patch.object(config, "AGENT_STATE_READ_TOKEN", READ_TOK):
+            self.assertFalse(notify._check_auth("Bearer \u00e9"))
+            self.assertFalse(notify._check_read_auth("Bearer \u00e9"))
+            self.assertFalse(light._check_light_read_auth("Bearer \u00e9", "\u00e9", None))
+            self.assertFalse(auth.check_dashboard_basic_auth(HTTPBasicCredentials(username="\u00e9", password="\u00e9")))
+
 
 class TF07DashboardFailClosedTest(TempDBTestCase):
     """TF-07: Dashboard auth fails closed unless DASHBOARD_PASSWORD or dev opt-in is set."""

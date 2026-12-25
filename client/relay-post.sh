@@ -53,6 +53,18 @@ esac
 ENDPOINT="$1"
 PAYLOAD="$2"
 
+case "$ENDPOINT" in
+  ""|*[[:space:]]*|*"?"*|*"#"*|*../*|*/..)
+    echo "[relay-post] Refusing invalid endpoint path" >&2
+    exit 1
+    ;;
+  /*) ;;
+  *)
+    echo "[relay-post] Refusing endpoint path without leading slash" >&2
+    exit 1
+    ;;
+esac
+
 for attempt in 1 2 3; do
   if curl -s -f "${CURL_PROTO_ARGS[@]}" --connect-timeout 3 --max-time 8 \
     -X POST "$RELAY_URL$ENDPOINT" \

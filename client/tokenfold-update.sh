@@ -125,7 +125,7 @@ esac
 # Strict 40-char lowercase-hex guard: the sha is interpolated into a URL, so
 # anything else (short/long hex, API error body, tampered response) is rejected.
 case "$sha" in
-  ""|*[!0-9a-f]*) exit 0 ;;
+  ""|*[!0123456789abcdef]*) exit 0 ;;
 esac
 [ "${#sha}" -eq 40 ] || exit 0
 [ "$sha" = "$(cat "$STAMP" 2>/dev/null)" ] && exit 0

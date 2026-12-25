@@ -150,6 +150,11 @@ class TF05RedirectAndUrlValidationTest(unittest.TestCase):
             "https://user:pass@usage.example.com",
             "https://usage.example.com?x=1",
             "https://usage.example.com#frag",
+            "https://usage.example.com?",
+            "https://usage.example.com#",
+            "https://usage.example.com:bad",
+            "https://usage.example.com:99999",
+            "https://usage.example.com/a\nb",
         ):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
@@ -185,7 +190,15 @@ class TF05RedirectAndUrlValidationTest(unittest.TestCase):
     def test_backfill_url_validation_and_no_redirect(self):
         for good in ("https://usage.example.com", "http://127.0.0.1:5055", "http://localhost:5000"):
             self.assertTrue(self.backfill.validate_server_url(good))
-        for bad in ("http://example.invalid", "ftp://example.invalid", "https://u:p@example.com"):
+        for bad in (
+            "http://example.invalid",
+            "ftp://example.invalid",
+            "https://u:p@example.com",
+            "https://example.com?",
+            "https://example.com#",
+            "https://example.com:bad",
+            "https://example.com/a\nb",
+        ):
             with self.assertRaises(ValueError):
                 self.backfill.validate_server_url(bad)
 
@@ -209,6 +222,7 @@ class TF05RedirectAndUrlValidationTest(unittest.TestCase):
         text = script.read_text()
         self.assertIn("--proto '=https'", text)
         self.assertIn("--tlsv1.2", text)
+        self.assertIn("[!0123456789abcdef]", text)
         r_syntax = subprocess.run([BASH, "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(r_syntax.returncode, 0, r_syntax.stderr)
 
@@ -232,6 +246,22 @@ class TF05RedirectAndUrlValidationTest(unittest.TestCase):
                     timeout=15,
                 )
                 self.assertNotEqual(r.returncode, 0, f"accepted {bad_url!r}")
+
+        # Endpoint path must start with '/' (prevents @evil.com authority hijack).
+        for bad_ep in ("@evil.com", "api/notify", "/api/notify?x=1", "/api/../evil", ""):
+            with self.subTest(bad_ep=bad_ep):
+                r_ep = subprocess.run(
+                    [BASH, str(script), bad_ep, '{"title":"x"}'],
+                    capture_output=True,
+                    text=True,
+                    env={
+                        **os.environ,
+                        "NOTIFY_RELAY_URL": "http://localhost",
+                        "NOTIFY_RELAY_TOKEN": "tok",
+                    },
+                    timeout=15,
+                )
+                self.assertNotEqual(r_ep.returncode, 0, f"accepted endpoint {bad_ep!r}")
 
         # Loopback HTTP succeeds without following redirects.
         server, hits = _start_redirect_server()
@@ -265,6 +295,7 @@ class TF06BootstrapAndUpdaterHardeningTest(unittest.TestCase):
         text = script.read_text()
         self.assertIn("--proto '=https'", text)
         self.assertIn("--tlsv1.2", text)
+        self.assertIn("[!0123456789abcdef]", text)
         r_syntax = subprocess.run([BASH, "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(r_syntax.returncode, 0, r_syntax.stderr)
 
@@ -297,6 +328,7 @@ class TF06BootstrapAndUpdaterHardeningTest(unittest.TestCase):
         text = script.read_text()
         self.assertIn("--proto '=https'", text)
         self.assertIn("--tlsv1.2", text)
+        self.assertIn("[!0123456789abcdef]", text)
         r_syntax = subprocess.run([SH, "-n", str(script)], capture_output=True, text=True)
         self.assertEqual(r_syntax.returncode, 0, r_syntax.stderr)
 

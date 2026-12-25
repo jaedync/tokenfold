@@ -30,7 +30,7 @@ die() { printf '[bootstrap] error: %s\n' "$*" >&2; exit 1; }
 # Optional exact 40-char lowercase hex commit SHA pin when using the default URL.
 if [ -n "${TOKENFOLD_BOOTSTRAP_SHA:-}" ]; then
   case "$TOKENFOLD_BOOTSTRAP_SHA" in
-    *[!0-9a-f]*) die "TOKENFOLD_BOOTSTRAP_SHA must be a 40-char lowercase hex SHA" ;;
+    *[!0123456789abcdef]*) die "TOKENFOLD_BOOTSTRAP_SHA must be a 40-char lowercase hex SHA" ;;
   esac
   [ "${#TOKENFOLD_BOOTSTRAP_SHA}" -eq 40 ] \
     || die "TOKENFOLD_BOOTSTRAP_SHA must be a 40-char lowercase hex SHA"

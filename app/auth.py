@@ -9,6 +9,12 @@ import app.config as config
 _basic = HTTPBasic(auto_error=False)
 
 
+def ct_equal(a: str, b: str) -> bool:
+    """Constant-time UTF-8 string comparison; handles non-ASCII header bytes
+    without raising TypeError."""
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
 def check_dashboard_basic_auth(credentials: HTTPBasicCredentials | None) -> bool:
     """Return True iff DASHBOARD_PASSWORD is configured and Basic credentials match.
 
@@ -20,8 +26,8 @@ def check_dashboard_basic_auth(credentials: HTTPBasicCredentials | None) -> bool
         return False
     user = config.DASHBOARD_USER or "admin"
     # Constant-time compare BOTH fields; evaluate both to avoid early-out timing leaks.
-    u_ok = hmac.compare_digest(credentials.username, user)
-    p_ok = hmac.compare_digest(credentials.password, password)
+    u_ok = ct_equal(credentials.username, user)
+    p_ok = ct_equal(credentials.password, password)
     return u_ok and p_ok
 
 
@@ -53,7 +59,7 @@ def _unauthorized():
 def require_api_key(x_api_key: str = Header(default="", alias="X-API-Key")):
     """Shared machine auth. Constant-time; fail-closed when STATS_API_KEY unset."""
     expected = config.STATS_API_KEY
-    if not expected or not hmac.compare_digest(x_api_key, expected):
+    if not expected or not ct_equal(x_api_key, expected):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
@@ -61,7 +67,7 @@ def require_read_key(x_api_key: str = Header(default="", alias="X-API-Key")):
     """Read-only machine auth: STATS_API_KEY or READ_API_KEY. Constant-time,
     both compared every call; an unset key never matches (fail-closed)."""
     ingest, read = config.STATS_API_KEY, config.READ_API_KEY
-    ok_ingest = bool(ingest) and hmac.compare_digest(x_api_key, ingest)
-    ok_read = bool(read) and hmac.compare_digest(x_api_key, read)
+    ok_ingest = bool(ingest) and ct_equal(x_api_key, ingest)
+    ok_read = bool(read) and ct_equal(x_api_key, read)
     if not (ok_ingest or ok_read):
         raise HTTPException(status_code=401, detail="Invalid API key")
