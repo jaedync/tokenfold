@@ -104,7 +104,10 @@ def binding(windows, now=None):
     """
     long_windows = [w for w in windows
                     if w.get("kind") in LONG_KINDS and not never_binds(w)]
-    fresh_long = [w for w in long_windows if not w.get("stale")]
+    # The month figure adds the spend recorded since an old meter reading, so
+    # it is current even when the meter itself is stale.
+    fresh_long = [w for w in long_windows
+                  if not w.get("stale") or w.get("kind") == "month"]
     candidates = fresh_long or long_windows
     if not any(at_risk(w) for w in candidates):
         scored_ids = {w.get("id") for w in candidates if _score(w) is not None}

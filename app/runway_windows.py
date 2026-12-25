@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 
 from .limit_windows import _iso_to_epoch
 from .providers import QUOTA_PROVIDER_LABELS
-from .quota_freshness import QUOTA_STALE_AFTER_S
+from .quota_freshness import MAX_CLOCK_SKEW_S, QUOTA_STALE_AFTER_S
 from .runway_rules import kind_for, usd_left, usd_per_point
 from .usage_pace import FIVE_HOUR_S, WEEK_S
 
@@ -36,10 +36,11 @@ def pace_subset(pace):
 
 
 def _freshness(observed, resets_at, now):
-    """(stale, age_s). Stale: no observation, future observation, older than
-    the quota freshness limit, or a window that has already reset."""
+    """(stale, age_s). Stale: no observation, one further ahead than the clock
+    skew that ingest accepts, one older than the quota freshness limit, or a
+    window that has already reset."""
     age = now - observed if _num(observed) else None
-    stale = (age is None or age < 0 or age > QUOTA_STALE_AFTER_S
+    stale = (age is None or not -MAX_CLOCK_SKEW_S <= age <= QUOTA_STALE_AFTER_S
              or not _num(resets_at) or resets_at <= now)
     return stale, (max(0, round(age)) if age is not None else None)
 
@@ -187,16 +188,20 @@ def month_window(block, now):
         "reaches_100_epoch": _month_reaches_100(block, now),
         "elapsed_fraction": block["elapsed_fraction"],
     }
-    # Meter-backed modes report the meter's own observation time and staleness;
-    # the live event estimate is computed at now.
+    # Meter-backed modes report the meter's own observation time; the live
+    # event estimate is computed at now.
+    source = block.get("source")
     observed = (block.get("meter_updated_epoch")
-                if block.get("source") in ("meter", "meter_anchored") else now)
-    return _window(
+                if source in ("meter", "meter_anchored") else now)
+    w = _window(
         id_="claude:month", provider="claude", key="month",
         label="Claude · Monthly budget", kind="month", window_s=end - start,
         pct=pct, resets_at=end, window_start=start, observed=observed,
         now=now, pace=pace, usd_spent=spent, per_point=budget / 100,
         left=max(0.0, budget - spent))
+    # The meter has its own 48 h rule (extra_usage.METER_STALE_S), which the
+    # source already states; the 1 h quota rule would call every night stale.
+    return {**w, "stale": source == "meter_anchored"}
 
 
 def budget_block(block):

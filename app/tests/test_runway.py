@@ -104,6 +104,21 @@ class RunwayTest(_HABase):
         self.assertIsNone(w["burn_pct_per_h"])
         self.assertIsNone(w["tight_epoch"])
 
+    def test_provider_reading_from_a_fast_clock_stays_current(self):
+        """provider_usage accepts and stores a reading up to 300 s ahead of
+        the server. A full window must keep the hero in that time."""
+        self._seed_oauth(sd_pct=2.0)
+        for ahead, stale, hero in ((2, False, "opencode-go:weekly"),
+                                   (299, False, "opencode-go:weekly"),
+                                   (400, True, "claude:seven_day")):
+            with self.subTest(ahead=ahead):
+                self._seed_provider(pct=100.0, observed=self.now + ahead)
+                with patch("app.api.time.time", return_value=self.now), \
+                        patch("app.provider_usage.MAX_CLOCK_SKEW_S", 1000):
+                    body = self._get()
+                self.assertEqual(self._by_id(body)["opencode-go:weekly"]["stale"], stale)
+                self.assertEqual(body["binding"], hero)
+
     def test_short_window_resetting_soon_is_waitable(self):
         self.fh_resets = self.now + 30 * 60
         self._seed_oauth()

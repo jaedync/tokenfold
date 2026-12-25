@@ -310,7 +310,8 @@ class TF09EnterpriseMeterStateMachineTest(TempDBTestCase):
         from app.runway_windows import month_window
 
         now = self._epoch("2026-07-09T12:00:00")
-        # Case A: 10-hour-old meter (fresh under 48h, stale under 1h quota freshness).
+        # Case A: 10-hour-old meter. The meter has its own 48 h rule, so it is
+        # current here; the 1 h quota rule must not call it stale.
         t_10h = now - 10 * 3600
         record_meter_reading(
             self.conn, "vm-a",
@@ -322,7 +323,7 @@ class TF09EnterpriseMeterStateMachineTest(TempDBTestCase):
         w_10h = month_window(block_10h, now)
         self.assertEqual(w_10h["observed_at"], t_10h)
         self.assertEqual(w_10h["age_s"], 10 * 3600)
-        self.assertTrue(w_10h["stale"])
+        self.assertFalse(w_10h["stale"])
 
         # Case B: 50-hour-old same-month meter (meter_anchored).
         self.conn.execute("DELETE FROM extra_usage_readings")
@@ -339,6 +340,32 @@ class TF09EnterpriseMeterStateMachineTest(TempDBTestCase):
         self.assertEqual(w_50h["observed_at"], t_50h)
         self.assertEqual(w_50h["age_s"], METER_STALE_S + 2 * 3600)
         self.assertTrue(w_50h["stale"])
+
+    def test_old_meter_keeps_the_work_hero_beside_a_fresh_provider_window(self):
+        """The month figure adds live spend to the meter, so the meter's age
+        never hands the work hero to another provider's window."""
+        from app.extra_usage import record_meter_reading
+        from app.monthly_budget import monthly_budget_block
+        from app.runway_rules import binding
+        from app.runway_windows import month_window
+
+        now = self._epoch("2026-07-09T12:00:00")
+        codex = {"id": "openai-codex:primary", "provider": "openai-codex",
+                 "kind": "long", "pct": 12.0, "resets_at": now + 4 * 86400,
+                 "pace": {"pace_state": "below", "projected_pct": 28.0},
+                 "tight_epoch": None, "stale": False}
+        for age_h, source in ((2, "meter"), (47, "meter"), (60, "meter_anchored")):
+            with self.subTest(age_h=age_h):
+                self.conn.execute("DELETE FROM extra_usage_readings")
+                self.conn.commit()
+                record_meter_reading(
+                    self.conn, "vm-a",
+                    {"used_credits": 25000.0, "monthly_limit": 100000.0},
+                    now - age_h * 3600)
+                block = monthly_budget_block(self.conn, now)
+                self.assertEqual(block["source"], source)
+                self.assertEqual(binding([month_window(block, now), codex], now),
+                                 "claude:month")
 
     def test_delayed_rollover_after_utc_midnight_is_consistent_across_surfaces(self):
         """Conflict 4: pre-reset reading at 00:05 UTC must not pollute July MTD or trajectory."""
@@ -804,7 +831,6 @@ class TF09RandomizedPropertyTest(TempDBTestCase):
         from app.month_hero import month_hero_block
         from app.month_trajectory import month_points
         from app.monthly_budget import _month_bounds_utc, monthly_budget_block, set_budget
-        from app.quota_freshness import QUOTA_STALE_AFTER_S
         from app.runway_windows import month_window
 
         for seed in range(15):
@@ -884,8 +910,7 @@ class TF09RandomizedPropertyTest(TempDBTestCase):
                     if budget["source"] in ("meter", "meter_anchored"):
                         self.assertAlmostEqual(hero["value"], budget["mtd_cost"], places=2)
                         self.assertEqual(win["observed_at"], budget["meter_updated_epoch"])
-                        expected_stale = (now - budget["meter_updated_epoch"]) > QUOTA_STALE_AFTER_S
-                        self.assertEqual(win["stale"], expected_stale)
+                        self.assertEqual(win["stale"], budget["source"] == "meter_anchored")
                     else:
                         self.assertEqual(win["observed_at"], now)
                         self.assertFalse(win["stale"])
