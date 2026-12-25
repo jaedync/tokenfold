@@ -355,12 +355,22 @@ const frames = page => page.evaluate(async () => { for (let i = 0; i < 3; i += 1
         await frames(page);
         assert.equal(await page.locator('.mo-col').nth(2).getAttribute('aria-pressed'), 'true');
         assert.deepEqual(await monthPos(page), [275, max], 'a tap on a bar must keep the swipe');
-        // A new range starts at its newest month again.
-        const all = page.locator('.p-history-months .seg [data-value="all"]');
-        if (await all.isVisible()) {
-          await all.tap();
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+      // A new range starts at its newest month again, also after a swipe.
+      {
+        const {page, errors, context} = await open(browser, {...phone, url: '/next?mock=1&scope=personal#history',
+          fixtureOverride: (name, data) => (name === 'spend-history'
+            ? {...data, months: [...data.months.map((m) => ({...m, month: `${+m.month.slice(0, 4) - 1}${m.month.slice(4)}`, partial: false})), ...data.months]} : null)});
+        await page.waitForSelector('.mo-chart');
+        for (const range of ['all', 'recent']) {
+          await page.evaluate(() => { document.querySelector('.mo-chart').scrollBy(-150, 0); });
           await frames(page);
-          assert.equal((await monthPos(page))[0], 0, 'a new range starts at the newest month');
+          assert.equal((await monthPos(page))[0], 150, `swiped before the range ${range}`);
+          await page.locator(`.p-history-months .seg [data-value="${range}"]`).tap();
+          await frames(page);
+          assert.equal((await monthPos(page))[0], 0, `the range ${range} starts at the newest month`);
         }
         assert.deepEqual(errors, []);
         await context.close();
