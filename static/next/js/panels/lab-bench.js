@@ -63,7 +63,6 @@ export default {
     el.append(head.el, state, h('div', { class: 'bh-body' },
       h('section', { class: 'bh-col', 'aria-label': 'Benchmarks' },
         h('h3', { class: 'kicker sub-k' }, 'Published benchmarks'),
-        h('p', { class: 'panel-sub bh-lead' }, 'Published reference scores per model. This is reference data, not your use.'),
         bench),
       h('section', { class: 'bh-col', 'aria-label': 'Cost per active hour' },
         h('h3', { class: 'kicker sub-k' }, 'Cost per active hour'),

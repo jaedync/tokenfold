@@ -19,8 +19,8 @@ async function check(name, action) {
   catch (error) { failures.push(name + ': ' + error.message); console.log('FAIL - ' + name + '\n  ' + error.message); }
 }
 
-async function open(browser, {viewport, url, api404 = false, fixtureOverride = null}) {
-  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago'});
+async function open(browser, {viewport, url, api404 = false, fixtureOverride = null, hasTouch = false, isMobile = false}) {
+  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago', hasTouch, isMobile});
   const page = await context.newPage();
   const errors = [];
   const requests = [];
@@ -522,9 +522,17 @@ const text = (page, sel) => page.locator(sel).first().innerText();
       const {page, errors, context} = await open(browser, {viewport: {width: 390, height: 844}, url: '/next?mock=1&scope=personal'});
       await page.waitForFunction(() => document.getElementById('mk-bind-v').textContent !== '—');
       assert.equal(await text(page, '#mk-bind-k'), '7D');
-      assert.match(await page.locator('#mk-bind-v').textContent(), /^92%?$/);
-      assert.match(await page.locator('#mk-short-v').textContent(), /^35%?$/);
+      assert.equal(await text(page, '#mk-bind-v'), '92%');
+      assert.equal(await text(page, '#mk-short-v'), '35%');
       assert.match(await page.getAttribute('#mark', 'title'), /Claude · 7-day, 92% used/);
+      const sizes = await page.evaluate(() => ({
+        pcDisplay: getComputedStyle(document.querySelector('#mk-bind-v .pc')).display,
+        pcFont: parseFloat(getComputedStyle(document.querySelector('#mk-bind-v .pc')).fontSize),
+        smallFont: parseFloat(getComputedStyle(document.querySelector('#mk-bind-k')).fontSize),
+      }));
+      assert.notEqual(sizes.pcDisplay, 'none', 'mobile masthead % unit hidden');
+      assert.ok(sizes.pcFont >= 11, `mobile % font ${sizes.pcFont} < 11px`);
+      assert.ok(sizes.smallFont >= 11, `mobile mark label font ${sizes.smallFont} < 11px`);
       assert.deepEqual(errors, []);
       await context.close();
     });
@@ -639,6 +647,50 @@ const text = (page, sel) => page.locator(sel).first().innerText();
           assert.match(metrics.bigText, /9\.19/, metrics.bigText);
           assert.match(metrics.bodyText, /919%/, metrics.bodyText);
         }
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    });
+
+    await check('touch polish: coarse pointer enforces 44 px targets and >= 11 px text on Runway', async () => {
+      for (const viewport of [{width: 834, height: 1194}, {width: 393, height: 659}]) {
+        const {page, errors, context} = await open(browser, {
+          viewport, url: '/next?mock=1&scope=personal#runway', hasTouch: true, isMobile: true,
+        });
+        await page.waitForSelector('.p-exchange .ex-v');
+        // Pin a window so .hero-auto is visible and measured too.
+        await page.click('.p-rail .rw[data-window="opencode-go:monthly"] .rw-pick');
+        await page.waitForSelector('.p-hero .hero-auto:not([hidden])');
+        const audit = await page.evaluate(() => {
+          const coarse = matchMedia('(pointer: coarse)').matches;
+          const overflow = document.documentElement.scrollWidth - innerWidth;
+          const sels = ['.tagline .seg button', '.tabs a', 'a.lb-wait', '.zoom button', '.hero-auto', '.foot a'];
+          const smallTargets = [];
+          for (const sel of sels) {
+            for (const el of document.querySelectorAll(sel)) {
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              if (r.width < 43.5 || r.height < 43.5) smallTargets.push({sel, text: el.textContent.trim(), w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10});
+            }
+          }
+          const smallText = [];
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            if (!node.nodeValue.trim()) continue;
+            const el = node.parentElement;
+            if (!el || el.closest('[hidden], .sr-only, noscript, script, style')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            const fs = parseFloat(getComputedStyle(el).fontSize);
+            if (fs < 10.95) smallText.push({text: node.nodeValue.trim().slice(0, 24), fs, cls: el.className});
+          }
+          return {coarse, overflow, smallTargets, smallText};
+        });
+        assert.equal(audit.coarse, true, 'coarse pointer not active');
+        assert.ok(audit.overflow <= 0, `overflow ${audit.overflow}px at ${viewport.width}`);
+        assert.deepEqual(audit.smallTargets, [], `undersized touch targets at ${viewport.width}: ${JSON.stringify(audit.smallTargets)}`);
+        assert.deepEqual(audit.smallText, [], `sub-11px text at ${viewport.width}: ${JSON.stringify(audit.smallText)}`);
         assert.deepEqual(errors, []);
         await context.close();
       }

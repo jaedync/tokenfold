@@ -73,7 +73,7 @@ function shares(g, m, days, c, tc) {
       if (th > best) { best = th; bd = i; }
     }
     if (best < 18) continue;
-    const fs = m.W < 560 ? 10 : 11.5, cx = xs(bd), cy = m.y((hi[bd] + lo[bd]) / 2) + 4, half = model.length * fs * 0.3;
+    const fs = m.W < 560 ? 11 : 11.5, cx = xs(bd), cy = m.y((hi[bd] + lo[bd]) / 2) + 4, half = model.length * fs * 0.3;
     const box = [cx - half - 4, cy - fs, cx + half + 4, cy + 3];
     if (box[0] < m.ml || box[2] > m.W - m.mr || boxes.some((o) => box[0] < o[2] && box[2] > o[0] && box[1] < o[3] && box[3] > o[1])) continue;
     boxes.push(box);
@@ -94,7 +94,7 @@ export default {
     el.setAttribute('aria-labelledby', head.id);
     const state = h('div');
     const wrap = h('div', { class: 'lo-wrap' });
-    const hint = h('p', { class: 'lo-hint' }, 'Drag across the days to set the period. Click one day to see only that day.');
+    const hint = h('p', { class: 'lo-hint' }, 'Drag across days to set the period, or select one day.');
     const note = h('p', { class: 'lo-note', hidden: true });
     const legend = h('div', { class: 'lo-legend' });
     el.append(head.el, state, wrap, hint, note, legend);

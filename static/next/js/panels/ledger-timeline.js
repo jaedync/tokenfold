@@ -9,9 +9,10 @@ import { derive, matched, dayStart, sessionName, projectLabel, DAY_S } from './l
 import { onThemeChange, themeColors } from '../palette.js';
 import { colorsFor, svg, tooltip, tipRow, money, plural, openSession, keepFocus, dayLabel, ledgerWait, ledgerStatus } from './ledger-kit.js';
 
-const H = 3600, ROW = 30, AX = 30, PAD = 6, MAX_THREADS = 4, MAX_ROWS = 8;
+const H = 3600, ROW = 30, ROW_COARSE = 44, HIT_COARSE = 44, AX = 30, PAD = 6, MAX_THREADS = 4, MAX_ROWS = 8;
 const dateFmt = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric' });
 const hourFmt = new Intl.DateTimeFormat('en-US', { hour: 'numeric' });
+const isCoarsePointer = () => typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
 function geometry(d, avail, phone) {
   const from = d.range.from;
@@ -25,15 +26,21 @@ function geometry(d, avail, phone) {
 // A burst of parallel sessions (a test loop, say) would need dozens of rows.
 // After MAX_ROWS a session shares the row that frees up first; those are
 // drawn first, so a full-size bar stays on top of them.
-function packLane(list, g, labelOf) {
+function packLane(list, g, labelOf, coarse) {
   const rows = [];
   const place = list.map((m) => {
     const x0 = g.x(Math.max(m.s.start, g.from)), x1 = Math.max(x0 + 3, g.x(Math.min(m.s.end, g.to)));
-    let r = rows.findIndex((end) => end + 5 <= x0);
+    const w = x1 - x0;
+    const hitW = coarse ? Math.max(HIT_COARSE, w) : w;
+    const hitX0 = coarse ? Math.max(0, Math.min(Math.max(0, g.W - hitW), x0 + w / 2 - hitW / 2)) : x0;
+    const hitX1 = hitX0 + hitW;
+    const startX = coarse && m.ok ? hitX0 : x0;
+    const endX = Math.max(coarse && m.ok ? hitX1 : x1, x1 + (labelOf(m, w) ? 42 : 0));
+    let r = rows.findIndex((end) => end + 5 <= startX);
     const over = r < 0 && rows.length >= MAX_ROWS;
     if (over) r = rows.indexOf(Math.min(...rows));
     else if (r < 0) { rows.push(0); r = rows.length - 1; }
-    rows[r] = Math.max(rows[r], x1 + (labelOf(m, x1 - x0) ? 42 : 0));
+    rows[r] = Math.max(rows[r], endX);
     return { ...m, r, x0, x1, over };
   });
   return { rows, place: [...place.filter((p) => p.over), ...place.filter((p) => !p.over)] };
@@ -43,10 +50,15 @@ function sessionG(p, top, ctx) {
   const { s } = p;
   const col = ctx.c.color(s.model);
   const hgt = Math.round(5 + 11 * Math.min(1, Math.log10(1 + p.total) / Math.log10(1 + ctx.costMax)));
-  const base = top + 15, w = Math.max(3, p.x1 - p.x0);
+  const base = top + (ctx.coarse ? 24 : 15), w = Math.max(3, p.x1 - p.x0);
   const g = svg('g', { class: `tl-sess${p.ok ? '' : ' is-dim'}${ctx.sel === s.id ? ' is-sel' : ''}`, 'data-sid': s.id, 'data-key': s.id,
     tabindex: p.ok && ctx.tabStop === s.id ? 0 : -1, role: 'button', 'aria-hidden': p.ok ? null : 'true',
     'aria-label': `${sessionName(s)}, ${s.machine}, ${money(p.total)}, ${plural(s.runs.length, 'subagent')}` });
+  if (ctx.coarse && p.ok) {
+    const hitW = Math.max(HIT_COARSE, w);
+    const hitX = Math.max(0, Math.min(Math.max(0, ctx.g.W - hitW), p.x0 + w / 2 - hitW / 2));
+    g.append(svg('rect', { class: 's-hit', x: hitX, y: top, width: hitW, height: ROW_COARSE, fill: 'transparent' }));
+  }
   g.append(svg('rect', { class: 's-bar', x: p.x0, y: base - hgt, width: w, height: hgt, fill: col.fill, stroke: w > 5 ? ctx.tc.ruleInk : null, 'stroke-width': w > 5 ? 1 : null }));
   if (s.live) g.append(svg('rect', { class: 'live-cap', x: p.x1 - 2, y: base - hgt - 3, width: 4, height: hgt + 6, fill: ctx.tc.red }));
   if (ctx.threads) {
@@ -114,7 +126,7 @@ export default {
         h('span', null, h('i', { class: 'k-bar' }), h('i', { class: 'k-bar thin' }), 'Session: colour is the orchestrator model, height is cost'),
         h('span', null, h('i', { class: 'k-sub' }, h('i'), h('i')), 'Its subagent runs, by model'),
         h('span', null, h('i', { class: 'k-now' }), 'Now')),
-      h('span', null, 'Click a session to see what it bought. Shaded bands are 00:00 to 07:00.'));
+      h('span', null, 'Select a session to see what it bought. Shaded bands are 00:00 to 07:00.'));
     el.append(head.el, empty, frame, foot);
     const tip = tooltip();
 
@@ -134,6 +146,8 @@ export default {
       patch(empty, d.listed.length ? null : h('p', { class: 'p-state' }, 'No sessions in this period.'));
       if (!d.listed.length) { setText(sub, ''); return; }
       const phone = window.innerWidth <= 700;
+      const coarse = isCoarsePointer();
+      const rowH = coarse ? ROW_COARSE : ROW;
       const g = geometry(d, avail, phone);
       const c = colorsFor(d);
       const costMax = Math.max(1, ...d.listed.map((x) => x.cost));
@@ -155,15 +169,15 @@ export default {
       const body = [], laneEls = [h('div', { class: 'tl-axis-spacer' })];
       let y = AX, shown = 0, runs = 0;
       const tc = themeColors();
-      const cctx = { c, tc, costMax, labelOf, threads, g, sel: s.ledgerDrawer, tabStop };
+      const cctx = { c, tc, costMax, labelOf, threads, g, coarse, sel: s.ledgerDrawer, tabStop };
       for (const [name, m] of lanesSorted) {
         const list = m.list;
-        const { rows, place } = packLane(list, g, labelOf);
-        const laneH = Math.max(64, rows.length * ROW + PAD * 2);
+        const { rows, place } = packLane(list, g, labelOf, coarse);
+        const laneH = Math.max(64, rows.length * rowH + PAD * 2);
         let laneCost = 0, laneN = 0;
         for (const p of place) {
           if (p.ok) { laneN += 1; shown += 1; laneCost += p.total; runs += p.s.runs.length; }
-          body.push(sessionG(p, y + PAD + p.r * ROW, cctx));
+          body.push(sessionG(p, y + PAD + p.r * rowH, cctx));
         }
         body.push(svg('line', { x1: 0, x2: g.W, y1: y + laneH, y2: y + laneH, stroke: tc.hair }));
         laneEls.push(h('div', { class: 'tl-lane', 'data-key': name, style: { height: `${laneH}px` } }, h('b', { title: name }, name),
@@ -172,7 +186,7 @@ export default {
       }
       const H_ = y;
       const nowEls = d.range.open ? [svg('line', { x1: g.x(d.now), x2: g.x(d.now), y1: AX - 6, y2: H_, stroke: tc.red, 'stroke-width': 3 }),
-        svg('rect', { x: g.x(d.now) - 17, y: AX - 25, width: 34, height: 16, fill: tc.redBg }),
+        svg('rect', { x: g.x(d.now) - 19, y: AX - 25, width: 38, height: 16, fill: tc.redBg }),
         svg('text', { x: g.x(d.now), y: AX - 13, 'text-anchor': 'middle', class: 'tl-now', text: 'NOW' })] : [];
       keepFocus(scroll, () => patch(scroll, svg('svg', { width: g.W, height: H_, viewBox: `0 0 ${g.W} ${H_}`, role: 'group', 'aria-label': 'Sessions by machine over time' },
         ...axis(g, d, H_, tc), svg('line', { x1: 0, x2: g.W, y1: AX, y2: AX, stroke: tc.ruleInk, 'stroke-width': 2 }), ...nowEls, ...body)));
@@ -243,13 +257,22 @@ export default {
     }) : null;
     if (ro) ro.observe(el);
     const unsubTheme = onThemeChange(() => render(true));
+    const coarseMq = typeof window.matchMedia === 'function' ? window.matchMedia('(pointer: coarse)') : null;
+    const onCoarse = () => render(true);
+    if (coarseMq && typeof coarseMq.addEventListener === 'function') coarseMq.addEventListener('change', onCoarse);
 
     return {
       update(s) {
         render(false);
         if (s.ledgerDrawer !== lastSel) { lastSel = s.ledgerDrawer; markSel(lastSel); }
       },
-      destroy() { unsubTheme(); cancelAnimationFrame(resizeRaf); if (ro) ro.disconnect(); tip.destroy(); },
+      destroy() {
+        unsubTheme();
+        if (coarseMq && typeof coarseMq.removeEventListener === 'function') coarseMq.removeEventListener('change', onCoarse);
+        cancelAnimationFrame(resizeRaf);
+        if (ro) ro.disconnect();
+        tip.destroy();
+      },
     };
   },
 };

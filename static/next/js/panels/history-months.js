@@ -62,7 +62,7 @@ function chart(rows, series, budget, picked, onPick) {
     h('span', { class: 'mo-x' }, r.label.short, r.partial ? h('small', null, 'to date') : null));
   });
   return h('div', { class: 'mo-chart' },
-    h('div', { class: 'mo-plot' }, grid,
+    h('div', { class: 'mo-plot', style: { '--n': String(rows.length) } }, grid,
       budget ? h('span', { class: 'mo-budget', style: { bottom: `${budget / top * 100}%` } }, h('em', null, `Budget ${f.usdShort(budget)}`)) : null,
       h('div', { class: 'mo-cols', 'data-dense': rows.length > 7 ? '1' : null, style: { '--n': String(rows.length) } }, cols)));
 }
@@ -79,7 +79,7 @@ export default {
     const state = h('div');
     const body = h('div', { class: 'mo-body' });
     el.append(head.el, lead, state, body);
-    let span = 'recent', picked = null, seen = null;
+    let span = 'recent', picked = null, seen = null, scrolledKey = null;
 
     function update(s) {
       const budget = budgetOf(s);
@@ -108,9 +108,14 @@ export default {
         }),
           readout(rows[pick], series, budget)),
         legend(providers),
-        h('p', { class: 'hl-note' }, rows.some((r) => r.partial)
-          ? 'The newest month is not over: its bar shows the spend to date, not a forecast. Select a bar to see its models.'
-          : 'Select a bar to see its models.'));
+        h('p', { class: 'hl-note' }, 'Select a bar to see its models.'));
+      // When touch layout scrolls the month bars horizontally, start at the newest months.
+      const sk = `${s.scope}|${span}|${rows.length}`;
+      if (sk !== scrolledKey) {
+        const mc = body.querySelector('.mo-chart');
+        if (mc && mc.scrollWidth > mc.clientWidth) mc.scrollLeft = mc.scrollWidth;
+        scrolledKey = sk;
+      }
     }
     return { update };
   },

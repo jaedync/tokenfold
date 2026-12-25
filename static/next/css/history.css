@@ -22,9 +22,9 @@
 .wsum dt { font: 700 11px/1.2 var(--text); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 .wsum dd { font: 400 24px/1.1 var(--display); margin-top: 3px; white-space: nowrap; }
 /* Peak strip: one column per window, oldest first; dashed line = 100%. */
-.ws-plot { position: relative; height: 128px; display: flex; align-items: flex-end; gap: clamp(1px, .5cqi, 4px); border-bottom: 3px solid var(--rule-ink); margin: 18px 0 26px; }
+.ws-plot { position: relative; height: 128px; display: flex; align-items: flex-end; gap: clamp(1px, .5cqi, 4px); border-bottom: 3px solid var(--rule-ink); margin: 28px 0 26px; }
 .ws-limit { position: absolute; left: 0; right: 0; top: 0; border-top: 2px dashed var(--ink); pointer-events: none; }
-.ws-limit em { position: absolute; right: 0; bottom: 3px; font: 700 11px/1 var(--text); font-style: normal; color: var(--muted); background: var(--paper); padding-left: 4px; }
+.ws-limit em { position: absolute; right: 0; bottom: 14px; font: 700 11px/1 var(--text); font-style: normal; color: var(--muted); background: var(--paper); padding-left: 4px; }
 .ws-col { flex: 1 1 0; min-width: 0; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; position: relative; }
 .hw-bar { display: block; width: 100%; max-width: 72px; min-height: 2px; background: var(--ink); position: relative; }
 .hw-bar[data-hit] { background: var(--red); }
@@ -56,7 +56,7 @@
   .wcards { grid-template-columns: 1fr 1fr; }
   .wc { padding: 10px 10px 11px; }
   .wc-v { font-size: 28px; }
-  .wc-peak .chip { font-size: 9.5px; letter-spacing: .1em; }
+  .wc-peak .chip { font-size: 11px; letter-spacing: .06em; }
 }
 @container (max-width: 340px) { .wcards { grid-template-columns: 1fr; } }
 
@@ -84,12 +84,12 @@
 .mo-col[data-partial] .mo-stack::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--paper) 60%, transparent) 0 3px, transparent 3px 7px); }
 .mo-total { position: absolute; bottom: calc(100% + 5px); left: 50%; transform: translateX(-50%); font: 800 11px/1 var(--text); white-space: nowrap; }
 .mo-x { position: absolute; top: calc(100% + 7px); left: 50%; transform: translateX(-50%); font: 700 11px/1.15 var(--text); color: var(--muted); text-align: center; white-space: nowrap; }
-.mo-x small { display: block; font-size: 9.5px; font-weight: 700; letter-spacing: .02em; }
+.mo-x small { display: block; font-size: 11px; font-weight: 700; letter-spacing: .02em; }
 .mo-col[aria-pressed='true'] .mo-x { color: var(--ink); font-weight: 800; }
 .hatch { background-image: repeating-linear-gradient(135deg, color-mix(in srgb, var(--ink) 28%, transparent) 0 2px, transparent 2px 5px) !important; }
 @container (max-width: 640px) {
   .mo-total { display: none; }
-  .mo-x { font-size: 10px; }
+  .mo-x { font-size: 11px; }
   /* Count from the end so the current month always keeps its label. */
   .mo-cols[data-dense] .mo-col:nth-last-child(even) .mo-x { visibility: hidden; }
   .mo-cols[data-dense] .mo-col[aria-pressed='true'] .mo-x { visibility: visible; }
@@ -170,4 +170,16 @@
   .p-history-meter { --reserve-default: 580px; }
   .p-history-windows { --reserve-default: 1300px; }
   .p-history-months { --reserve-default: 640px; }
+}
+@media (pointer: coarse) {
+  .mo-chart { overflow-x: auto; -webkit-overflow-scrolling: touch; padding-right: 12px; }
+  .mo-plot { min-width: calc(var(--n, 1) * 50px); }
+  .mo-cols { gap: 4px; }
+  .mo-col { min-width: 44px; }
+  .mo-cols[data-dense] .mo-col:nth-last-child(even) .mo-x { visibility: visible; }
+  .v-row input { min-height: 44px; }
+}
+@media (pointer: coarse) and (max-width: 960px) {
+  .mo-main { grid-template-columns: minmax(0, 1fr); }
+  .mo-read { border-left: 0; padding-left: 0; border-top: 3px solid var(--rule-ink); padding-top: 10px; }
 }

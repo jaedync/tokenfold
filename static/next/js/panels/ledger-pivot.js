@@ -214,10 +214,10 @@ export default {
       patch(table, thead, tbody, foot);
       more.hidden = isDay || nAll <= FEW_ROWS + 2;
       setText(more, all ? 'Show fewer' : `Show all ${f.int(nAll)} ${LABEL[dim].toLowerCase()}s`);
-      setText(note, isDay ? 'Each part of a session counts on the day it started. Click a day to make it the period.'
-        : isTool ? 'A tool has no cost of its own. Click a tool to see the sessions that used it.'
-          : dim === 'model' ? 'Active time counts each run, so subagent time adds on. Click a model to filter.'
-            : 'Click a row to filter every panel to it.');
+      setText(note, isDay ? 'Each part of a session counts on the day it started. Select a day to make it the period.'
+        : isTool ? 'A tool has no cost of its own. Select a tool to see the sessions that used it.'
+          : dim === 'model' ? 'Active time counts each run, so subagent time adds on. Select a model to filter.'
+            : 'Select a row to filter every panel to it.');
     }
     const unsubTheme = onThemeChange(() => render(true));
     return { update() { render(false); }, destroy() { unsubTheme(); } };

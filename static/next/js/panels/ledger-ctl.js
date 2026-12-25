@@ -62,7 +62,7 @@ export default {
         const { filters } = d.ui;
         patch(chips, filters.length
           ? [...filters.map((x) => chip(x, d)), filters.length > 1 ? h('button', { type: 'button', class: 'lc-clear', onclick: () => clearFilters(store) }, 'Clear all') : null]
-          : h('span', { class: 'lc-hint' }, 'No filters. Click a model, a row or a legend item to narrow every panel.'));
+          : h('span', { class: 'lc-hint' }, 'Select a model or row to filter'));
         quiet.hidden = !d.quietCount;
         setText(quiet, d.ui.showQuiet ? `Hide ${plural(d.quietCount, 'quiet session')}` : `${plural(d.quietCount, 'quiet session')} hidden · Show`);
         quiet.setAttribute('aria-pressed', String(d.ui.showQuiet));

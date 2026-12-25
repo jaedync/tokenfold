@@ -82,7 +82,7 @@ export default {
     el.setAttribute('aria-labelledby', head.id);
     const period = segmented('Period', PERIODS, ctx.store.get().labPeriod || 'recent', (v) => ctx.store.set('labPeriod', v));
     head.el.append(period.el);
-    const lead = h('p', { class: 'panel-sub hl-lead' }, 'The energy that the inference of your tokens used, and the water that cooled it. Tokenfold estimates both from published per-token figures; they are not measurements.');
+    const lead = h('p', { class: 'panel-sub hl-lead' }, 'Estimated from published per-token figures.');
     const state = h('div');
     const body = h('div', { class: 'en-body' });
     el.append(head.el, lead, state, body, methodology());

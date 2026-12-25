@@ -19,8 +19,8 @@ async function check(name, action) {
   catch (error) { failures.push(name + ': ' + error.message); console.log('FAIL - ' + name + '\n  ' + error.message); }
 }
 
-async function open(browser, {viewport, url, api404 = false, ledger = null}) {
-  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago'});
+async function open(browser, {viewport, url, api404 = false, ledger = null, hasTouch = false, isMobile = false}) {
+  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago', hasTouch, isMobile});
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push('pageerror: ' + e.message));
@@ -264,6 +264,75 @@ const noOverflow = page => page.evaluate(() => document.documentElement.scrollWi
       assert.equal(await page.locator('[data-view-link="runway"]').count(), 1);
       assert.deepEqual(errors, []);
       await context.close();
+    });
+
+    await check('touch polish: Ledger avoids Click copy, iPad hint truncation, and undersized coarse touch targets', async () => {
+      // Desktop: crisp filter hint with no "No filters" or "Click".
+      {
+        const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900}, url: MOCK});
+        await ready(page);
+        assert.equal(await text(page, '.lc-hint'), 'Select a model or row to filter');
+        assert.equal(await text(page, '.lo-hint'), 'Drag across days to set the period, or select one day.');
+        const bodyText = await page.evaluate(() => document.body.innerText);
+        assert.doesNotMatch(bodyText, /\bClick\b/, 'mouse-only verb Click in Ledger');
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+      // iPad Pro 11 and iPhone 15 touch checks.
+      for (const viewport of [{width: 834, height: 1194}, {width: 393, height: 659}]) {
+        const {page, errors, context} = await open(browser, {viewport, url: MOCK, hasTouch: true, isMobile: true});
+        await ready(page);
+        // Add a filter chip to check chip remove button touch size too.
+        await page.locator('.lo-legend .lg-item').first().click();
+        await page.waitForSelector('.lc-chip button');
+        const auditWithChip = await page.evaluate(() => {
+          const sels = ['.p-ledger-ctl .seg button', '.lc-quiet', '.lc-chip button', '.lo-tools .seg button', '.lg-item', '.pv-head .seg button', '.pv th button', '.pv-name', '.lt-btn', '.tl-sess:not(.is-dim)'];
+          const smallTargets = [];
+          for (const sel of sels) {
+            for (const el of document.querySelectorAll(sel)) {
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              if (r.width < 43.5 || r.height < 43.5) smallTargets.push({sel, w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10});
+            }
+          }
+          const smallText = [];
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node;
+          while ((node = walker.nextNode())) {
+            if (!node.nodeValue.trim()) continue;
+            const el = node.parentElement;
+            if (!el || el.closest('[hidden], .sr-only, noscript, script, style')) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            const fs = parseFloat(getComputedStyle(el).fontSize);
+            if (fs < 10.95) smallText.push({text: node.nodeValue.trim().slice(0, 24), fs, cls: el.getAttribute('class') || ''});
+          }
+          return {overflow: document.documentElement.scrollWidth - innerWidth, smallTargets, smallText};
+        });
+        assert.ok(auditWithChip.overflow <= 0, `overflow ${auditWithChip.overflow}px at ${viewport.width}`);
+        assert.deepEqual(auditWithChip.smallTargets, [], `undersized Ledger targets at ${viewport.width}: ${JSON.stringify(auditWithChip.smallTargets.slice(0, 8))}`);
+        assert.deepEqual(auditWithChip.smallText, [], `sub-11px Ledger text at ${viewport.width}: ${JSON.stringify(auditWithChip.smallText.slice(0, 8))}`);
+        // Remove chip and verify .lc-hint is hidden (not truncated) on <= 900px.
+        await page.click('.lc-chip button');
+        await page.waitForSelector('.lc-hint', {state: 'attached'});
+        const hintVisible = await page.locator('.lc-hint').isVisible();
+        assert.equal(hintVisible, false, `.lc-hint should hide below 900px at ${viewport.width}`);
+        // Check drawer touch targets too.
+        await page.locator('.lt-btn').first().click();
+        await page.waitForSelector('.drawer.is-open');
+        const drawerSmall = await page.evaluate(() => {
+          const out = [];
+          for (const el of document.querySelectorAll('.dr-nav button, .tree-more')) {
+            const r = el.getBoundingClientRect();
+            if (r.width === 0 || r.height === 0) continue;
+            if (r.width < 43.5 || r.height < 43.5) out.push({cls: el.className, w: r.width, h: r.height});
+          }
+          return out;
+        });
+        assert.deepEqual(drawerSmall, [], `undersized drawer targets at ${viewport.width}: ${JSON.stringify(drawerSmall)}`);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
     });
   } finally {
     await browser.close();

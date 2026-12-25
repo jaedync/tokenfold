@@ -19,8 +19,8 @@ async function check(name, action) {
   catch (error) { failures.push(name + ': ' + error.message); console.log('FAIL - ' + name + '\n  ' + error.message); }
 }
 
-async function open(browser, {viewport, url, api404 = false, fixtureOverride = null, delays = {}}) {
-  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago'});
+async function open(browser, {viewport, url, api404 = false, fixtureOverride = null, delays = {}, hasTouch = false, isMobile = false}) {
+  const context = await browser.newContext({viewport, timezoneId: 'America/Chicago', hasTouch, isMobile});
   const page = await context.newPage();
   const errors = [];
   const fixtures = [];
@@ -222,6 +222,82 @@ const sideways = page => page.evaluate(() => document.documentElement.scrollWidt
         await page.waitForFunction(() => [...document.querySelectorAll('#view .p-state')].filter(e => /unavailable/i.test(e.textContent)).length >= 3);
         assert.deepEqual(errors, []);
         await context.close();
+      }
+    });
+
+    await check('clean-copy cuts in History and Lab', async () => {
+      {
+        const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900}, url: '/next?mock=1&scope=personal#history'});
+        await page.waitForSelector('.p-history-value .vchart');
+        assert.equal(await text(page, '.p-history-months .hl-note'), 'Select a bar to see its models.');
+        assert.equal(await text(page, '.p-history-value .hl-lead'), 'Monthly spend across all plans at API list prices. Saved price stays in this browser.');
+        await page.click('[data-scope="enterprise"]');
+        await page.waitForSelector('.p-history-meter .mt-big');
+        assert.equal(await text(page, '.p-history-meter .hl-lead'), 'Work usage has no quota windows; this meter is the limit.');
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+      {
+        const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900}, url: '/next?mock=1&scope=personal#lab'});
+        await page.waitForSelector('.p-lab-bench .hr-tbl');
+        assert.equal(await page.locator('[aria-label="Benchmarks"] .panel-sub').count(), 0, 'Published benchmarks redundant caption still present');
+        assert.equal(await text(page, '.p-lab-energy .hl-lead'), 'Estimated from published per-token figures.');
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+    });
+
+    await check('touch polish: History 100% clears grant marker and History/Lab meet 44 px and 11 px floors', async () => {
+      for (const viewport of [{width: 834, height: 1194}, {width: 393, height: 659}]) {
+        for (const view of ['history', 'lab']) {
+          const {page, errors, context} = await open(browser, {
+            viewport, url: `/next?mock=1&scope=personal#${view}`, hasTouch: true, isMobile: true,
+          });
+          await page.waitForSelector(view === 'history' ? '.p-history-value .vchart' : '.p-lab-bench .hr-tbl');
+          const audit = await page.evaluate((viewName) => {
+            const overflow = document.documentElement.scrollWidth - innerWidth;
+            let limitCollision = false;
+            if (viewName === 'history') {
+              const lim = document.querySelector('.ws-limit em')?.getBoundingClientRect();
+              for (const g of document.querySelectorAll('.ws-grant')) {
+                const gr = g.getBoundingClientRect();
+                if (lim && !(lim.right <= gr.left || lim.left >= gr.right || lim.bottom <= gr.top || lim.top >= gr.bottom)) {
+                  limitCollision = true;
+                }
+              }
+            }
+            const sels = viewName === 'history'
+              ? ['.p-history-windows .seg button', '.mo-col', '.v-row input', '.v-row .btn']
+              : ['.p-lab-energy .seg button', '.p-lab-bench .seg button', '.sv-log summary', '.lab-method summary'];
+            const smallTargets = [];
+            for (const sel of sels) {
+              for (const el of document.querySelectorAll(sel)) {
+                const r = el.getBoundingClientRect();
+                if (r.width === 0 || r.height === 0) continue;
+                if (r.width < 43.5 || r.height < 43.5) smallTargets.push({sel, w: Math.round(r.width * 10) / 10, h: Math.round(r.height * 10) / 10});
+              }
+            }
+            const smallText = [];
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+              if (!node.nodeValue.trim()) continue;
+              const el = node.parentElement;
+              if (!el || el.closest('[hidden], .sr-only, noscript, script, style')) continue;
+              const r = el.getBoundingClientRect();
+              if (r.width === 0 || r.height === 0) continue;
+              const fs = parseFloat(getComputedStyle(el).fontSize);
+              if (fs < 10.95) smallText.push({text: node.nodeValue.trim().slice(0, 24), fs, cls: el.getAttribute('class') || ''});
+            }
+            return {overflow, limitCollision, smallTargets, smallText};
+          }, view);
+          assert.ok(audit.overflow <= 0, `${view} overflow ${audit.overflow}px at ${viewport.width}`);
+          assert.equal(audit.limitCollision, false, `100% label collided with .ws-grant at ${viewport.width}`);
+          assert.deepEqual(audit.smallTargets, [], `undersized ${view} targets at ${viewport.width}: ${JSON.stringify(audit.smallTargets.slice(0, 8))}`);
+          assert.deepEqual(audit.smallText, [], `sub-11px ${view} text at ${viewport.width}: ${JSON.stringify(audit.smallText.slice(0, 8))}`);
+          assert.deepEqual(errors, []);
+          await context.close();
+        }
       }
     });
   } finally {
