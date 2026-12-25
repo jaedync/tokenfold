@@ -184,9 +184,9 @@ class Sonnet5NamingAndOrderTest(unittest.TestCase):
 
 
 class UnknownFallbackWithTsTest(unittest.TestCase):
-    """The no-silent-fallback contract is unchanged when ts_epoch is passed:
-    $0 + unpriced flag + one rate-limited forced LiteLLM refresh, and the
-    model-independent web-search fee still bills."""
+    """Passing ts_epoch for an unknown model keeps $0 token pricing while still
+    charging the model-independent web-search fee (general unknown-model and
+    refresh behavior is covered in test_pricing_unknown.py)."""
 
     def setUp(self):
         self._lp = patch.object(pricing, "load_pricing", lambda force=False: None)

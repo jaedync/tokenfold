@@ -55,8 +55,11 @@ async function open(browser, {
     if (fixture) fixtures.push(fixture[1]);
     if (fixture && delays[fixture[1]]) await new Promise(r => setTimeout(r, delays[fixture[1]]));
     if (fixture && override) {
-      const body = override(fixture[1], JSON.parse(fs.readFileSync(path.join(FIXTURES, fixture[1] + '.json'), 'utf8')));
-      if (body) return route.fulfill({json: body});
+      const fixturePath = path.join(FIXTURES, fixture[1] + '.json');
+      if (fs.existsSync(fixturePath)) {
+        const body = override(fixture[1], JSON.parse(fs.readFileSync(fixturePath, 'utf8')));
+        if (body) return route.fulfill({json: body});
+      }
     }
     if (pathname.startsWith('/static/')) return route.fulfill({path: path.join(ROOT, pathname)});
     if (u.pathname.startsWith('/api/')) apis.push(u.pathname + u.search);

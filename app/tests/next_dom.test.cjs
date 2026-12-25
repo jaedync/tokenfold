@@ -572,13 +572,35 @@ const {check, finish} = createRunner();
       }
       // With windows present but no automatic binding window, say why and how to pin.
       const noBinding = (name, body) => (name === 'runway' ? {...body, binding: null} : null);
-      const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900},
-        url: '/next?mock=1&scope=personal#runway', fixtureOverride: noBinding});
-      await page.waitForFunction(() => /No automatic main window/.test(document.querySelector('[data-panel="hero"]').textContent));
-      await page.waitForFunction(() => document.querySelector('[data-panel="chart"] .p-state') !== null, null, {timeout: 5000});
-      assert.match(await page.locator('[data-panel="chart"] .p-state').innerText(), /No automatic main window/i);
-      assert.deepEqual(errors, []);
-      await context.close();
+      {
+        const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900},
+          url: '/next?mock=1&scope=personal#runway', fixtureOverride: noBinding});
+        await page.waitForFunction(() => /No automatic main window/.test(document.querySelector('[data-panel="hero"]').textContent));
+        await page.waitForFunction(() => document.querySelector('[data-panel="chart"] .p-state') !== null, null, {timeout: 5000});
+        assert.match(await page.locator('[data-panel="chart"] .p-state').innerText(), /No automatic main window/i);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+      // Switching from populated Personal to empty Work resets the title, keeps zoom hidden on theme change,
+      // and never tells Work users to pin from the hidden All windows rail even when provider windows exist.
+      {
+        const emptyWorkWithProviders = (name, body) => (name === 'runway-work'
+          ? {...body, binding: null, windows: [{id: 'codex:primary', provider: 'codex', kind: 'long', label: 'Codex 7d'}]}
+          : null);
+        const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900},
+          url: '/next?mock=1&scope=personal#runway', fixtureOverride: emptyWorkWithProviders});
+        await page.waitForSelector('.p-chart canvas');
+        assert.notEqual(await text(page, '.p-chart .panel-title'), 'Trajectory');
+        await page.click('[data-scope="enterprise"]');
+        await page.waitForFunction(() => /billing meter/i.test(document.querySelector('[data-panel="chart"] .p-state')?.textContent || ''), null, {timeout: 5000});
+        assert.equal(await text(page, '.p-chart .panel-title'), 'Trajectory');
+        assert.equal(await page.locator('.p-chart .zoom').isHidden(), true);
+        await page.emulateMedia({colorScheme: 'dark'});
+        assert.equal(await page.locator('.p-chart .zoom').isHidden(), true, 'theme change must not unhide zoom on empty panel');
+        assert.equal(await text(page, '.p-chart .panel-title'), 'Trajectory');
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
     });
 
     await check('cache busting: every module and asset loads from the versioned path', async () => {

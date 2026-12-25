@@ -324,6 +324,26 @@ const {check, finish} = createRunner();
           return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth];
         });
         assert.deepEqual(pos, [pos[1], pos[1]], `after landscape-to-portrait rotation: ${JSON.stringify(pos)}`);
+        // Portrait -> landscape -> portrait round-trip stays pinned to newest months.
+        await page.setViewportSize({width: 852, height: 393});
+        await page.waitForFunction(() => {
+          const m = document.querySelector('.mo-chart');
+          return m && m.scrollWidth <= m.clientWidth;
+        }, null, {timeout: 3000});
+        await page.setViewportSize({width: 393, height: 659});
+        await page.waitForFunction(() => {
+          const m = document.querySelector('.mo-chart');
+          return m && m.scrollWidth > m.clientWidth && Math.abs(m.scrollLeft - (m.scrollWidth - m.clientWidth)) <= 1;
+        }, null, {timeout: 3000});
+        // Manual scroll away from the right edge stays preserved when picking a bar.
+        await page.evaluate(() => {
+          const m = document.querySelector('.mo-chart');
+          m.scrollLeft = 24;
+          m.dispatchEvent(new Event('scroll'));
+        });
+        await page.locator('.mo-col').first().tap();
+        const manualPos = await page.evaluate(() => Math.round(document.querySelector('.mo-chart').scrollLeft));
+        assert.equal(manualPos, 24, `manual scroll position must be preserved, got ${manualPos}`);
         assert.deepEqual(errors, []);
         await context.close();
       }
