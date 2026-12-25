@@ -33,18 +33,50 @@ if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 100000 ]; th
   tail -c 50000 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
 fi
 
-# Single-flight lock. A fresh lock means an update is in progress — bail.
-# A stale lock (>10 min) is a crashed prior run — reclaim it.
-if ! mkdir "$LOCK" 2>/dev/null; then
-  if [ -n "$(find "$LOCK" -maxdepth 0 -mmin +10 2>/dev/null)" ]; then
-    rm -rf "$LOCK"
-    mkdir "$LOCK" 2>/dev/null || exit 0
-  else
-    exit 0
+# Single-flight lock with PID liveness and owner-token verification.
+# Never steals a live updater's lock regardless of elapsed time, atomically
+# reclaims locks left behind by dead PIDs, and never deletes another run's
+# lock in its EXIT trap.
+acquire_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then
+    return 0
   fi
-fi
+  lock_pid=$(cat "$LOCK/pid" 2>/dev/null || true)
+  case "$lock_pid" in
+    ""|*[!0-9]*)
+      # No valid PID recorded yet: only reclaim if abandoned >1 min (crashed
+      # right after mkdir, or legacy pre-PID lock directory).
+      [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ] || return 1
+      ;;
+    *)
+      # Holder is still alive — never steal an active update lock.
+      if kill -0 "$lock_pid" 2>/dev/null; then
+        return 1
+      fi
+      ;;
+  esac
+  stale="$LOCK.stale.$$"
+  if mv "$LOCK" "$stale" 2>/dev/null; then
+    rm -rf "$stale"
+    mkdir "$LOCK" 2>/dev/null && return 0
+  fi
+  return 1
+}
+
+acquire_lock || exit 0
+
+LOCK_TOKEN="$$-$(python3 -c 'import uuid; print(uuid.uuid4().hex)' 2>/dev/null || date +%s)"
+printf '%s\n' "$$" > "$LOCK/pid"
+printf '%s\n' "$LOCK_TOKEN" > "$LOCK/token"
+
 TMPD=""
-trap 'rm -rf "$LOCK" "$TMPD"' EXIT
+cleanup() {
+  [ -n "$TMPD" ] && rm -rf "$TMPD"
+  if [ -n "$LOCK_TOKEN" ] && [ "$(cat "$LOCK/token" 2>/dev/null || true)" = "$LOCK_TOKEN" ]; then
+    rm -rf "$LOCK"
+  fi
+}
+trap cleanup EXIT INT TERM HUP
 
 # Latest client/ commit sha. Any network/HTTP/parse failure = silent skip.
 sha=$(curl -fsS -m 10 -H "User-Agent: tokenfold-update" "$API" 2>/dev/null \
@@ -72,9 +104,10 @@ if [ -z "$installer" ]; then
   exit 0
 fi
 
-# TOKENFOLD_NO_UPDATE guards against any recursive update spawn from inside
-# the installer's verification push.
-if TOKENFOLD_NO_UPDATE=1 bash "$installer" >> "$LOG" 2>&1; then
+# TOKENFOLD_NO_UPDATE guards against any recursive update spawn; --no-push
+# avoids colliding with the concurrent detached push or watch daemon on
+# ~/.tokenfold-push.lock while still running the /api/ingest auth probe.
+if TOKENFOLD_NO_UPDATE=1 bash "$installer" --no-push >> "$LOG" 2>&1; then
   printf '%s' "$sha" > "$STAMP"
   log "client updated to $sha"
 else

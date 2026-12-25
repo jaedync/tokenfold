@@ -77,29 +77,6 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-command -v python3 >/dev/null 2>&1 || die "python3 is required but not found on PATH"
-command -v curl    >/dev/null 2>&1 || die "curl is required but not found on PATH"
-
-# ── Resolve URL ───────────────────────────────────────────────────────────────
-if [ -z "$URL" ]; then URL="${TOKENFOLD_URL:-}"; fi
-if [ -z "$URL" ] && [ -f "$CONFIG_DIR/notify-relay-url" ]; then
-  URL="$(cat "$CONFIG_DIR/notify-relay-url")"
-fi
-[ -n "$URL" ] || die "no server URL. Pass --url <SERVER_URL>, set \$TOKENFOLD_URL, or have $CONFIG_DIR/notify-relay-url from a prior install"
-URL="${URL%/}"  # strip trailing slash
-
-# ── Resolve token (never logged) ──────────────────────────────────────────────
-if [ -z "$TOKEN" ]; then TOKEN="${TOKENFOLD_API_KEY:-}"; fi
-if [ -z "$TOKEN" ] && [ -f "$CONFIG_DIR/tokenfold-api-key" ]; then
-  TOKEN="$(cat "$CONFIG_DIR/tokenfold-api-key")"
-fi
-if [ -z "$TOKEN" ] && [ -f "$CONFIG_DIR/notify-relay-token" ]; then
-  TOKEN="$(cat "$CONFIG_DIR/notify-relay-token")"
-fi
-
-echo "tokenfold hook installer"
-echo "  server: $URL"
-
 # ── Legacy reporter cleanup ───────────────────────────────────────────────────
 # Retire the previous-paradigm periodic reporter so the machine has exactly ONE
 # reporter (the hook). Everything is BACKED UP (renamed *.bak-tokenfold), never
@@ -154,11 +131,38 @@ cleanup_legacy() {
 }
 
 if [ "$CLEANUP_ONLY" -eq 1 ]; then
+  if [ "$VERIFY_ONLY" -eq 1 ] || [ "$INSTALL_WATCH" -eq 1 ]; then
+    die "--cleanup-only cannot be combined with --verify-only or --watch"
+  fi
+  echo "tokenfold hook installer"
   echo "retiring legacy reporter (backups kept)…"
   cleanup_legacy
   echo; ok "cleanup complete."
   exit 0
 fi
+
+command -v python3 >/dev/null 2>&1 || die "python3 is required but not found on PATH"
+command -v curl    >/dev/null 2>&1 || die "curl is required but not found on PATH"
+
+# ── Resolve URL ───────────────────────────────────────────────────────────────
+if [ -z "$URL" ]; then URL="${TOKENFOLD_URL:-}"; fi
+if [ -z "$URL" ] && [ -f "$CONFIG_DIR/notify-relay-url" ]; then
+  URL="$(cat "$CONFIG_DIR/notify-relay-url")"
+fi
+[ -n "$URL" ] || die "no server URL. Pass --url <SERVER_URL>, set \$TOKENFOLD_URL, or have $CONFIG_DIR/notify-relay-url from a prior install"
+URL="${URL%/}"  # strip trailing slash
+
+# ── Resolve token (never logged) ──────────────────────────────────────────────
+if [ -z "$TOKEN" ]; then TOKEN="${TOKENFOLD_API_KEY:-}"; fi
+if [ -z "$TOKEN" ] && [ -f "$CONFIG_DIR/tokenfold-api-key" ]; then
+  TOKEN="$(cat "$CONFIG_DIR/tokenfold-api-key")"
+fi
+if [ -z "$TOKEN" ] && [ -f "$CONFIG_DIR/notify-relay-token" ]; then
+  TOKEN="$(cat "$CONFIG_DIR/notify-relay-token")"
+fi
+
+echo "tokenfold hook installer"
+echo "  server: $URL"
 
 # ── Opt-in resident watcher (macOS launchd) ───────────────────────────────────
 # Installs the --watch daemon as a LaunchAgent: events land within ~1s instead
@@ -318,9 +322,14 @@ PY
   fi
 
   # 5. Opt-in resident watcher (macOS launchd). The push script it runs was just
-  #    installed to $HOOKS_DIR/tokenfold-push.py above.
+  #    installed to $HOOKS_DIR/tokenfold-push.py above. Reload an already-installed
+  #    watch agent automatically on upgrade (e.g. during self-update) so it does
+  #    not keep running old code in memory.
   if [ "$INSTALL_WATCH" -eq 1 ]; then
     echo "installing resident watcher (--watch)…"
+    install_watch_agent
+  elif [ "$(uname -s)" = "Darwin" ] && [ -f "$LAUNCH_AGENTS/$WATCH_LABEL.plist" ]; then
+    echo "reloading existing resident watcher ($WATCH_LABEL)…"
     install_watch_agent
   fi
 fi

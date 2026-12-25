@@ -42,13 +42,22 @@ TOKENFOLD_API_KEY="$(cat "$TOKEN_FILE")"
 
 # Debounce (for high-frequency hooks like PostToolUse): when
 # TOKENFOLD_MIN_INTERVAL is set, skip if a push started in the last N seconds.
-# Stamp races are benign — the server dedups by uuid.
+# Undebounced hooks (Stop/SessionEnd) always run AND refresh the stamp so an
+# immediate PostToolUse does not bypass debounce.
+STAMP="$HOME/.tokenfold-last-push"
+now=$(date +%s)
 if [ -n "$TOKENFOLD_MIN_INTERVAL" ]; then
-  STAMP="$HOME/.tokenfold-last-push"
-  now=$(date +%s)
   last=$(cat "$STAMP" 2>/dev/null || echo 0)
+  case "$last" in
+    ""|*[!0-9]*) last=0 ;;
+  esac
   [ $((now - last)) -lt "$TOKENFOLD_MIN_INTERVAL" ] && exit 0
-  echo "$now" > "$STAMP"
+fi
+stamp_tmp="$STAMP.$$"
+if printf '%s\n' "$now" > "$stamp_tmp" 2>/dev/null; then
+  mv -f "$stamp_tmp" "$STAMP" 2>/dev/null || rm -f "$stamp_tmp"
+else
+  printf '%s\n' "$now" > "$STAMP" 2>/dev/null || true
 fi
 
 # Detach so the hook returns immediately. setsid on Linux, nohup fallback on macOS.
