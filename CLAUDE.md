@@ -17,7 +17,7 @@ docker compose logs -f tokenfold
 
 # Local dev (no Docker)
 pip install -r requirements.txt
-STATS_API_KEY=test uvicorn app.main:app --reload --host 127.0.0.1 --port 5000
+STATS_API_KEY=test TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD=1 uvicorn app.main:app --reload --host 127.0.0.1 --port 5000
 
 # Run legacy data migration
 docker compose exec tokenfold python -m migrate.import_jsonl
@@ -105,6 +105,8 @@ Indexes on: `session_id+type+ts_epoch`, `day`, `request_id`, `model`, `source_ma
 | `TZ` | `America/Chicago` | Timezone for daily bucketing |
 | `STATS_OWNER` | (empty) | Display name shown on dashboard |
 | `NOTIFY_TOKEN` | (empty) | Auth token for `/api/notify` (falls back to `STATS_API_KEY`) |
+| `AGENT_STATE_READ_TOKEN` | (empty) | Read-only bearer token for the fleet reads (`/api/agent-state`, `/api/agent-events`, `GET /api/light`); when set, `NOTIFY_TOKEN` can only write. `TOKENFOLD_READ_API_KEY` reads `/api/ha` only |
+| `DASHBOARD_PASSWORD` | (required) | Dashboard Basic auth (user `DASHBOARD_USER`). Empty: dashboard routes answer 503, unless `TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD=1` (local dev) |
 | `HA_URL` | (empty) | Home Assistant URL for notification relay |
 | `HA_TOKEN` | (empty) | Home Assistant long-lived access token |
 | `HA_DEVICES` | (empty) | Comma-separated HA notify targets |

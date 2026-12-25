@@ -27,7 +27,7 @@ A lightweight client runs on each machine (via cron or launchd), pushing session
 git clone https://github.com/jaedync/tokenfold.git
 cd tokenfold
 cp .env.example .env
-# Edit .env - set STATS_API_KEY to a random secret
+# Edit .env - set STATS_API_KEY and DASHBOARD_PASSWORD to random secrets
 docker compose up -d
 ```
 
@@ -113,10 +113,14 @@ Legacy `CLAUDE_STATS_*` env vars are still supported as fallbacks.
 |----------|---------|-------------|
 | `STATS_API_KEY` | *(required)* | API key for authenticating client pushes |
 | `TOKENFOLD_READ_API_KEY` | *(empty)* | Optional read-only key for `GET /api/ha` only (display hosts). Every write route refuses it. Empty disables it |
+| `DASHBOARD_USER` | `admin` | User name for the dashboard login (HTTP Basic auth) |
+| `DASHBOARD_PASSWORD` | *(required)* | Password for the dashboard login. When it is empty, the dashboard answers 503 |
+| `TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD` | `0` | Local development only: `1` opens the dashboard when `DASHBOARD_PASSWORD` is empty |
 | `TZ` | `America/Chicago` | Timezone for daily bucketing |
 | `DB_PATH` | `/app/data/tokenfold.db` | SQLite database path |
 | `STATS_OWNER` | *(empty)* | Display name shown on the dashboard |
 | `NOTIFY_TOKEN` | *(empty)* | Auth token for `/api/notify` (falls back to `STATS_API_KEY`) |
+| `AGENT_STATE_READ_TOKEN` | *(empty)* | Read-only bearer token for `/api/agent-state`, `/api/agent-events` and `GET /api/light`. When it is set, `NOTIFY_TOKEN` can only write |
 | `HA_URL` | *(empty)* | Home Assistant URL (e.g. `http://homeassistant.local:8123`) |
 | `HA_TOKEN` | *(empty)* | Home Assistant long-lived access token |
 | `HA_DEVICES` | *(empty)* | Comma-separated HA notify targets (e.g. `mobile_app_phone`) |
@@ -214,10 +218,10 @@ Claude Code CLI  ->  ~/.claude/projects/**/*.jsonl
 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
-| `GET` | `/` | No | Dashboard: Runway, Ledger, History, Lab (`/next` is an alias) |
-| `GET` | `/classic` | No | The old dashboard |
-| `GET` | `/api/stats` | No | Full stats JSON |
-| `GET` | `/api/stats/version` | No | Cache version (for polling) |
+| `GET` | `/` | Basic | Dashboard: Runway, Ledger, History, Lab (`/next` is an alias) |
+| `GET` | `/classic` | Basic | The old dashboard |
+| `GET` | `/api/stats` | Basic | Full stats JSON |
+| `GET` | `/api/stats/version` | Basic | Cache version (for polling) |
 | `POST` | `/api/ingest` | `X-API-Key` | Ingest Claude Code JSONL session events |
 | `POST` | `/api/ingest/pi` | `X-API-Key` | Ingest typed, privacy-scrubbed Pi Agent events; provider-aware reported costs and required dotfleet `work`/`personal` account class |
 | `POST` | `/api/desktop-metadata` | `X-API-Key` | Ingest Claude Desktop session metadata (macOS) |
@@ -231,7 +235,7 @@ Claude Code CLI  ->  ~/.claude/projects/**/*.jsonl
 
 ```bash
 pip install -r requirements.txt
-STATS_API_KEY=test uvicorn app.main:app --reload --host 127.0.0.1 --port 5000
+STATS_API_KEY=test TOKENFOLD_ALLOW_UNAUTHENTICATED_DASHBOARD=1 uvicorn app.main:app --reload --host 127.0.0.1 --port 5000
 ```
 
 ## License
