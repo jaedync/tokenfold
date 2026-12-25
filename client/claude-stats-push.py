@@ -12,6 +12,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -79,7 +80,9 @@ CURSOR_FILE = Path(os.environ.get(
 CLAUDE_DIR = Path.home() / ".claude" / "projects"
 DESKTOP_DIR = Path.home() / "Library" / "Application Support" / "Claude" / "claude-code-sessions"
 DESKTOP_CURSOR_KEY = "__desktop_last_activity_ms"
-STAT_CACHE_KEY = "__stat_cache"  # {path: [mtime_ns, size]} — skip unchanged files
+# {path: [mtime_ns, size, byte_offset, inode]} — combines skip-stat and O(1)
+# tail-seek metadata without duplicating path keys in the cursor JSON.
+STAT_CACHE_KEY = "__stat_cache"
 USAGE_FETCH_STAMP = Path.home() / ".tokenfold-usage-stamp"
 USAGE_FETCH_MIN_INTERVAL = 300  # don't hit Anthropic's usage API > once / 5 min
 CREDENTIALS_FILE = Path.home() / ".claude" / ".credentials.json"
@@ -107,15 +110,21 @@ def err(msg):
     print(f"[tokenfold] {msg}", file=sys.stderr)
 
 
+def _file_stat(path: Path):
+    """Return (mtime_ns, size, ino) for path, or None on OSError."""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
 def _file_sig(path: Path):
     """A cheap change-signature for a transcript file: [mtime_ns, size].
     Captured BEFORE reading, so any append during/after the read leaves a
     newer signature next run -> the file is re-read and new lines caught."""
-    try:
-        st = path.stat()
-        return [st.st_mtime_ns, st.st_size]
-    except OSError:
-        return None
+    st = _file_stat(path)
+    return [st[0], st[1]] if st is not None else None
 
 
 def read_desktop_cursor(cursors: dict) -> int:
@@ -140,14 +149,21 @@ def load_cursors() -> dict:
 
 
 def save_cursors(cursors: dict):
-    # Atomic write: a Stop push can run concurrently with an in-flight
-    # PostToolUse push (Stop/SessionEnd are undebounced). A plain write_text
-    # truncates then rewrites, so a concurrent load_cursors() can read a torn
-    # file -> {} -> cursors reset to 0 -> entire history re-sent. tmp + replace
-    # makes readers see only the complete old or complete new file.
-    tmp = CURSOR_FILE.with_suffix(CURSOR_FILE.suffix + ".tmp")
-    tmp.write_text(json.dumps(cursors, indent=2))
-    os.replace(tmp, CURSOR_FILE)
+    # Atomic write with a unique per-thread temp filename so concurrent writers
+    # never race on a shared .tmp path. Compact JSON avoids pretty-printing the
+    # multi-MB cursor file on every push tick.
+    tmp = CURSOR_FILE.with_name(
+        f"{CURSOR_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    )
+    try:
+        tmp.write_text(json.dumps(cursors, separators=(",", ":")))
+        os.replace(tmp, CURSOR_FILE)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def split_signature(b64):
@@ -317,20 +333,20 @@ def strip_content(rec: dict) -> dict:
     return rec
 
 
+def _project_dir_for(jsonl_path: Path) -> str:
+    """First directory component under CLAUDE_DIR, matching find_session_files."""
+    try:
+        rel = jsonl_path.relative_to(CLAUDE_DIR)
+        return rel.parts[0] if rel.parts else "unknown"
+    except ValueError:
+        return "unknown"
+
+
 def find_session_files() -> list[tuple[str, Path]]:
     """Find all JSONL session files, returning (project_dir, path) tuples."""
     if not CLAUDE_DIR.exists():
         return []
-    results = []
-    for jsonl_path in sorted(CLAUDE_DIR.rglob("*.jsonl")):
-        # project_dir is the first dir under projects/
-        try:
-            rel = jsonl_path.relative_to(CLAUDE_DIR)
-            project_dir = rel.parts[0] if rel.parts else "unknown"
-        except ValueError:
-            project_dir = "unknown"
-        results.append((project_dir, jsonl_path))
-    return results
+    return [(_project_dir_for(p), p) for p in sorted(CLAUDE_DIR.rglob("*.jsonl"))]
 
 
 def desktop_dir() -> Path | None:
@@ -746,6 +762,106 @@ def hot_set_changed(paths, prev_sigs) -> bool:
 
 # ── Push cycle (shared by one-shot and watch) ──
 
+# Scoped file list used by watch_loop so 1s hot ticks skip full rglob while
+# keeping run_push_cycle(cursors)'s 1-arg signature intact for callers/tests.
+_SCOPED_FILES: tuple[list[tuple[str, Path]], bool] | None = None
+
+
+def _read_complete_tail(
+    jsonl_path: Path,
+    cursor_line: int,
+    byte_entry,
+    st_size: int,
+    st_ino: int,
+) -> tuple[int, int, int, list[bytes], bool]:
+    """Read only complete newline-terminated lines past the saved byte offset.
+
+    Returns (start_line_num, new_line_num, new_byte_offset, complete_lines, has_partial).
+    Resets to byte 0 / line 0 when the file shrank (st_size < byte_offset) or
+    its inode changed (rotation/replacement). Upgrades legacy int-only cursors
+    in one pass without re-sending already-consumed lines.
+    """
+    byte_offset: int | None = None
+    if (isinstance(byte_entry, list) and len(byte_entry) == 2
+            and isinstance(byte_entry[0], int) and byte_entry[0] >= 0):
+        saved_offset, saved_ino = byte_entry
+        if st_size < saved_offset or (saved_ino is not None and saved_ino != st_ino):
+            cursor_line = 0
+            byte_offset = 0
+        else:
+            byte_offset = saved_offset
+
+    if byte_offset is None and cursor_line > 0:
+        # One-time migration from legacy int-only cursor: skip cursor_line
+        # complete newline-terminated lines to locate the exact byte offset.
+        skipped = 0
+        offset = 0
+        complete_lines: list[bytes] = []
+        has_partial = False
+        with open(jsonl_path, "rb") as f:
+            for line in f:
+                if not line.endswith(b"\n"):
+                    has_partial = True
+                    break
+                if skipped < cursor_line:
+                    skipped += 1
+                    offset += len(line)
+                else:
+                    complete_lines.append(line[:-1])
+                    offset += len(line)
+        if skipped < cursor_line:
+            # File shrank below the legacy line cursor; restart from byte 0.
+            cursor_line = 0
+            byte_offset = 0
+        else:
+            return (cursor_line, cursor_line + len(complete_lines), offset,
+                    complete_lines, has_partial)
+
+    if byte_offset is None:
+        byte_offset = 0
+
+    with open(jsonl_path, "rb") as f:
+        if byte_offset > 0:
+            f.seek(byte_offset)
+        raw = f.read()
+
+    if not raw:
+        return (cursor_line, cursor_line, byte_offset, [], False)
+
+    last_nl = raw.rfind(b"\n")
+    if last_nl == -1:
+        # Only an incomplete trailing line exists; do not advance past it.
+        return (cursor_line, cursor_line, byte_offset, [], True)
+
+    complete_raw = raw[:last_nl + 1]
+    has_partial = last_nl < len(raw) - 1
+    complete_lines = complete_raw.split(b"\n")[:-1]
+    new_line_num = cursor_line + len(complete_lines)
+    new_byte_offset = byte_offset + len(complete_raw)
+    return (cursor_line, new_line_num, new_byte_offset, complete_lines, has_partial)
+
+
+def _run_scoped_cycle(
+    cursors: dict,
+    files: list[tuple[str, Path]],
+    *,
+    is_full_scan: bool,
+) -> dict:
+    global _SCOPED_FILES
+    prev = _SCOPED_FILES
+    _SCOPED_FILES = (files, is_full_scan)
+    try:
+        return run_push_cycle(cursors)
+    finally:
+        _SCOPED_FILES = prev
+
+
+def _run_hot_cycle(cursors: dict, hot_paths: list[Path]) -> dict:
+    """Push only the given hot paths without globbing CLAUDE_DIR."""
+    files = [(_project_dir_for(p), p) for p in hot_paths]
+    return _run_scoped_cycle(cursors, files, is_full_scan=False)
+
+
 def run_push_cycle(cursors: dict) -> dict:
     """Scan session files, push new events, advance cursors. Returns the
     (mutated) cursors dict; caller is responsible for save_cursors().
@@ -757,58 +873,85 @@ def run_push_cycle(cursors: dict) -> dict:
     total_accepted = 0
     total_dupes = 0
 
-    # stat cache: skip files unchanged since we last fully consumed them, so a
-    # hook fire stats N files instead of reading every byte of all of them.
+    if _SCOPED_FILES is not None:
+        target_files, is_full_scan = _SCOPED_FILES
+    else:
+        target_files = find_session_files()
+        is_full_scan = True
+
+    # stat cache: {path: [mtime_ns, size, byte_offset, ino]} (legacy entries may
+    # have only [mtime_ns, size]). Avoids duplicating path keys across dicts.
     stat_cache = cursors.get(STAT_CACHE_KEY)
     if not isinstance(stat_cache, dict):
         stat_cache = {}
-    fresh_stats = {}
+    fresh_stats = {} if is_full_scan else dict(stat_cache)
 
-    for project_dir, jsonl_path in find_session_files():
+    for project_dir, jsonl_path in target_files:
         cursor_key = str(jsonl_path)
-        cursor_line = cursors.get(cursor_key, 0)
+        raw_cursor = cursors.get(cursor_key, 0)
+        cursor_line = raw_cursor if isinstance(raw_cursor, int) else 0
+        cached = stat_cache.get(cursor_key)
+        byte_entry = (cached[2:4] if isinstance(cached, list) and len(cached) >= 4
+                      else None)
 
         # Fast skip: we've fully consumed this file before AND its signature
-        # is unchanged -> nothing new, don't open it. (sig captured pre-read.)
-        sig = _file_sig(jsonl_path)
-        if cursor_line and sig is not None and stat_cache.get(cursor_key) == sig:
-            fresh_stats[cursor_key] = sig
+        # and inode are unchanged -> nothing new, don't open it.
+        st = _file_stat(jsonl_path)
+        if st is None:
+            continue
+        sig = [st[0], st[1]]
+        st_size, st_ino = st[1], st[2]
+        sig_match = (isinstance(cached, list) and len(cached) >= 2
+                     and cached[:2] == sig)
+        ino_ok = (byte_entry is None
+                  or (byte_entry[1] is None or byte_entry[1] == st_ino))
+        if cursor_line and sig_match and ino_ok:
+            fresh_stats[cursor_key] = cached
             continue
 
-        # Read new lines
+        # Read only new complete newline-terminated lines from byte_offset
         try:
-            with open(jsonl_path) as f:
-                all_lines = f.readlines()
+            start_line, new_line_num, new_byte_offset, complete_lines, has_partial = (
+                _read_complete_tail(jsonl_path, cursor_line, byte_entry, st_size, st_ino)
+            )
         except OSError as e:
             log(f"Cannot read {jsonl_path}: {e}")
             continue
 
-        if cursor_line >= len(all_lines):
-            fresh_stats[cursor_key] = sig  # fully consumed, remember to skip
-            continue  # No new lines
+        def _entry(offset: int, partial: bool) -> list[int]:
+            return [0, -1, offset, st_ino] if partial else [st[0], st[1], offset, st_ino]
 
-        new_lines = all_lines[cursor_line:]
-        log(f"{jsonl_path.name}: {len(new_lines)} new lines (from line {cursor_line})")
+        if not complete_lines:
+            if not has_partial:
+                cursors[cursor_key] = new_line_num
+                fresh_stats[cursor_key] = _entry(new_byte_offset, False)
+            elif new_byte_offset > 0 or cached is not None:
+                fresh_stats[cursor_key] = _entry(new_byte_offset, True)
+            continue
+
+        log(f"{jsonl_path.name}: {len(complete_lines)} new lines (from line {start_line})")
 
         # Parse and strip
         events = []
-        for line in new_lines:
+        for raw_line in complete_lines:
             try:
-                rec = json.loads(line)
+                rec = json.loads(raw_line.decode("utf-8", errors="replace"))
             except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(rec, dict):
                 continue
             events.append(strip_content(rec))
 
         if not events:
-            cursors[cursor_key] = len(all_lines)
-            fresh_stats[cursor_key] = sig
+            cursors[cursor_key] = new_line_num
+            fresh_stats[cursor_key] = _entry(new_byte_offset, has_partial)
             continue
 
         # Send in batches
         session_file = jsonl_path.name
         for batch_start in range(0, len(events), BATCH_SIZE):
             batch = events[batch_start:batch_start + BATCH_SIZE]
-            batch_cursor = cursor_line + batch_start
+            batch_cursor = start_line + batch_start
             result = push_batch(project_dir, session_file, batch_cursor, batch, account)
             if result:
                 total_accepted += result.get("accepted", 0)
@@ -816,15 +959,17 @@ def run_push_cycle(cursors: dict) -> dict:
                 log(f"  -> accepted={result['accepted']}, dupes={result['duplicates']}")
             else:
                 log(f"  -> FAILED batch at line {batch_cursor}, will retry next run")
+                if cached is not None:
+                    fresh_stats[cursor_key] = cached
                 break  # Stop processing this file, retry next run
         else:
-            # All batches succeeded - update cursor + remember signature.
+            # All batches succeeded - update cursor + byte offset + signature.
             # sig is the PRE-read value: if the file grew during the read we
-            # re-read once next run (sig mismatch) rather than skip unread data.
-            cursors[cursor_key] = len(all_lines)
-            fresh_stats[cursor_key] = sig
+            # re-read the new tail next run rather than skip unread data.
+            cursors[cursor_key] = new_line_num
+            fresh_stats[cursor_key] = _entry(new_byte_offset, has_partial)
 
-    # Only keep signatures for files seen this run (prunes deleted transcripts).
+    # On full scans prune deleted transcripts; on hot ticks preserve cold entries.
     cursors[STAT_CACHE_KEY] = fresh_stats
 
     # Desktop session metadata (macOS-only, no-op otherwise).
@@ -852,25 +997,37 @@ def _watch_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _consumed_sigs(cursors: dict) -> dict:
+    """Snapshot of [mtime_ns, size] signatures last fully consumed and acknowledged."""
+    sc = cursors.get(STAT_CACHE_KEY)
+    if not isinstance(sc, dict):
+        return {}
+    return {
+        k: v[:2] for k, v in sc.items()
+        if isinstance(v, list) and len(v) >= 2 and isinstance(v[1], int) and v[1] >= 0
+    }
+
+
 def watch_loop(max_iterations=None) -> None:
     """Resident poll loop. Every HOT_POLL_S seconds, stat only the hot set
-    (O(hot set), no opens, no globbing); on a signature change run a push cycle.
-    Every RESCAN_S seconds, do a full glob rescan to discover brand-new session
-    files and refresh the hot set, and always tick the usage fetch (its own 300s
-    stamp keeps the external cadence unchanged).
+    (O(hot set), no opens, no globbing); on a signature change run a hot push
+    cycle over those files without re-globbing CLAUDE_DIR. Every RESCAN_S
+    seconds, do a full glob rescan to discover brand-new session files and
+    refresh the hot set, and always tick the usage fetch (its own 300s stamp
+    keeps the external cadence unchanged).
 
     Cursor safety: cursors are held IN MEMORY across cycles and saved after each
-    push cycle. A crashed cycle leaves the last-saved cursor on disk (which the
-    server has already ingested, since we only advance a cursor after a
-    successful batch), so cursors never wind forward past un-pushed data. The
-    server dedups by UUID, so a replay of the in-memory tail is harmless.
+    push cycle. Baseline signatures come from cursors[STAT_CACHE_KEY] (never
+    from post-cycle disk stats), so pre-existing unpushed events at startup,
+    events appended during an HTTP upload, and failed batches are never masked.
 
     max_iterations bounds the loop for tests; None runs forever.
     """
     cursors = load_cursors()
     files = find_session_files()
+    file_proj = {str(p): pd for pd, p in files}
     hot = select_hot_set(files)
-    sigs = snapshot_sigs(hot)
+    sigs = _consumed_sigs(cursors)
     last_rescan = time.time()
     iteration = 0
 
@@ -884,22 +1041,24 @@ def watch_loop(max_iterations=None) -> None:
             if do_rescan:
                 last_rescan = now
                 files = find_session_files()
+                file_proj = {str(p): pd for pd, p in files}
                 hot = select_hot_set(files, now=now)
                 # A fresh glob may reveal new/changed files: compare against the
-                # signatures we last recorded, then push if anything moved.
+                # consumed signatures, then push if anything moved.
                 if hot_set_changed(hot, sigs):
-                    cursors = run_push_cycle(cursors)
+                    cursors = _run_scoped_cycle(cursors, files, is_full_scan=True)
                     save_cursors(cursors)
                     did_cycle = True
-                sigs = snapshot_sigs(hot)
+                sigs = _consumed_sigs(cursors)
                 # Usage meter freshness during idle: fire at least once per
                 # rescan even when no events moved. Its 300s stamp gate throttles
                 # the actual Anthropic call.
                 _fetch_and_push_usage()
             elif hot_set_changed(hot, sigs):
-                cursors = run_push_cycle(cursors)
+                hot_files = [(file_proj.get(str(p), _project_dir_for(p)), p) for p in hot]
+                cursors = _run_scoped_cycle(cursors, hot_files, is_full_scan=False)
                 save_cursors(cursors)
-                sigs = snapshot_sigs(hot)
+                sigs = _consumed_sigs(cursors)
                 did_cycle = True
                 _fetch_and_push_usage()
 
