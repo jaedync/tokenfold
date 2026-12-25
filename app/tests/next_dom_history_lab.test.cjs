@@ -335,13 +335,13 @@ const {check, finish} = createRunner();
           const m = document.querySelector('.mo-chart');
           return m && m.scrollWidth > m.clientWidth && Math.abs(m.scrollLeft - (m.scrollWidth - m.clientWidth)) <= 1;
         }, null, {timeout: 3000});
-        // Manual scroll away from the right edge stays preserved when picking a bar.
+        // Manual scroll away from the right edge stays preserved when picking a visible bar.
         await page.evaluate(() => {
           const m = document.querySelector('.mo-chart');
           m.scrollLeft = 24;
           m.dispatchEvent(new Event('scroll'));
         });
-        await page.locator('.mo-col').first().tap();
+        await page.locator('.mo-col').nth(2).tap();
         const manualPos = await page.evaluate(() => Math.round(document.querySelector('.mo-chart').scrollLeft));
         assert.equal(manualPos, 24, `manual scroll position must be preserved, got ${manualPos}`);
         assert.deepEqual(errors, []);

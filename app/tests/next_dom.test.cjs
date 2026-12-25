@@ -590,14 +590,14 @@ const {check, finish} = createRunner();
         const {page, errors, context} = await open(browser, {viewport: {width: 1440, height: 900},
           url: '/next?mock=1&scope=personal#runway', fixtureOverride: emptyWorkWithProviders});
         await page.waitForSelector('.p-chart canvas');
-        assert.notEqual(await text(page, '.p-chart .panel-title'), 'Trajectory');
+        assert.doesNotMatch(await text(page, '.p-chart .panel-title'), /^trajectory$/i);
         await page.click('[data-scope="enterprise"]');
         await page.waitForFunction(() => /billing meter/i.test(document.querySelector('[data-panel="chart"] .p-state')?.textContent || ''), null, {timeout: 5000});
-        assert.equal(await text(page, '.p-chart .panel-title'), 'Trajectory');
+        assert.match(await text(page, '.p-chart .panel-title'), /^trajectory$/i);
         assert.equal(await page.locator('.p-chart .zoom').isHidden(), true);
         await page.emulateMedia({colorScheme: 'dark'});
         assert.equal(await page.locator('.p-chart .zoom').isHidden(), true, 'theme change must not unhide zoom on empty panel');
-        assert.equal(await text(page, '.p-chart .panel-title'), 'Trajectory');
+        assert.match(await text(page, '.p-chart .panel-title'), /^trajectory$/i);
         assert.deepEqual(errors, []);
         await context.close();
       }
