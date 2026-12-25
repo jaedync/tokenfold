@@ -328,6 +328,53 @@ const sideways = page => page.evaluate(() => document.documentElement.scrollWidt
         assert.deepEqual(errors, []);
         await context.close();
       }
+      // Dollar labels on the y-axis stay visible on iPhone without swiping left.
+      {
+        const {page, errors, context} = await open(browser, {...phone, url: '/next?mock=1&scope=personal#history'});
+        await page.waitForSelector('.mo-chart');
+        const vis = await page.evaluate(() => {
+          const panel = document.querySelector('.p-history-months').getBoundingClientRect();
+          const chart = document.querySelector('.mo-chart');
+          const chartRect = chart.getBoundingClientRect();
+          const labels = [...document.querySelectorAll('.p-history-months .mo-y, .p-history-months .mo-gl em')];
+          return {
+            scrollLeft: Math.round(chart.scrollLeft),
+            maxScroll: chart.scrollWidth - chart.clientWidth,
+            count: labels.length,
+            offscreen: labels.filter((el) => {
+              const r = el.getBoundingClientRect();
+              const clippedByChart = chart.contains(el) && r.left < chartRect.left - 0.5;
+              return r.width === 0 || r.height === 0 || clippedByChart || r.left < panel.left - 0.5 || r.right > innerWidth + 0.5;
+            }).map((el) => ({text: el.textContent, left: Math.round(el.getBoundingClientRect().left)})),
+            texts: labels.map((el) => el.textContent.trim()),
+          };
+        });
+        assert.ok(vis.maxScroll > 0 && vis.scrollLeft === vis.maxScroll, `starts at newest month: ${JSON.stringify(vis)}`);
+        assert.ok(vis.count >= 2 && vis.texts.every((t) => /^\$/.test(t)), `dollar labels missing: ${JSON.stringify(vis)}`);
+        assert.deepEqual(vis.offscreen, [], `dollar labels offscreen before swipe: ${JSON.stringify(vis)}`);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
+      // Rotating from landscape to portrait keeps the month chart scrolled to the newest months.
+      {
+        const {page, errors, context} = await open(browser, {
+          viewport: {width: 852, height: 393}, hasTouch: true, isMobile: true,
+          url: '/next?mock=1&scope=personal#history',
+        });
+        await page.waitForSelector('.mo-chart');
+        await page.setViewportSize({width: 393, height: 659});
+        await page.waitForFunction(() => {
+          const m = document.querySelector('.mo-chart');
+          return m && m.scrollWidth > m.clientWidth && Math.abs(m.scrollLeft - (m.scrollWidth - m.clientWidth)) <= 1;
+        }, null, {timeout: 3000});
+        const pos = await page.evaluate(() => {
+          const m = document.querySelector('.mo-chart');
+          return [Math.round(m.scrollLeft), m.scrollWidth - m.clientWidth];
+        });
+        assert.deepEqual(pos, [pos[1], pos[1]], `after landscape-to-portrait rotation: ${JSON.stringify(pos)}`);
+        assert.deepEqual(errors, []);
+        await context.close();
+      }
     });
   } finally {
     await browser.close();

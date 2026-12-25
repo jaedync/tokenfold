@@ -8,7 +8,7 @@ import uPlot from '../../vendor/uplot/uPlot.esm.js';
 import { h, patch, setText, segmented, panelHead } from '../dom.js';
 import * as f from '../format.js';
 import { bindingWindow, dataOf, nowFrom } from '../select.js';
-import { feedLine } from '../panel.js';
+import { feedLine, stateLine } from '../panel.js';
 import { onThemeChange, themeColors } from '../palette.js';
 import { modelColors } from './ledger-colors.js';
 
@@ -463,8 +463,15 @@ export default {
     function update(s) {
       lastState = s;
       const line1 = feedLine(s.runway, 'the limit feed');
-      if (line1 || !bindingWindow(dataOf(s.runway), s.pin)) {
-        patch(state, line1);
+      const runway = dataOf(s.runway);
+      if (line1 || !bindingWindow(runway, s.pin)) {
+        const hasWindows = Boolean(runway && Array.isArray(runway.windows) && runway.windows.length);
+        // Without this line the panel showed only its title: no chart and no reason.
+        patch(state, line1 || (runway ? stateLine(
+          hasWindows ? 'No automatic main window, so there is no chart.' : 'No limit window has data yet, so there is no chart.',
+          hasWindows ? 'Select any long window in All windows to show its trajectory.'
+            : s.scope === 'enterprise' ? 'The chart draws the monthly billing meter after a work machine reports it.'
+              : 'The chart draws the binding quota window after the quota feed reports it.') : null));
         body.hidden = true; seg.el.hidden = true;
         return;
       }

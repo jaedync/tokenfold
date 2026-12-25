@@ -47,8 +47,13 @@ function readout(row, series, budget) {
 function chart(rows, series, budget, picked, onPick) {
   const max = Math.max(budget || 0, ...rows.map((r) => r.total || 0));
   const { top, step } = niceScale(max * 1.04);
+  const axisTicks = [];
   const grid = [];
-  for (let v = 0; v <= top + 1e-9; v += step) grid.push(h('span', { class: 'mo-gl', style: { bottom: `${v / top * 100}%` } }, h('em', null, f.usdShort(v))));
+  for (let v = 0; v <= top + 1e-9; v += step) {
+    const bottom = `${v / top * 100}%`;
+    axisTicks.push(h('em', { class: 'mo-y', style: { bottom } }, f.usdShort(v)));
+    grid.push(h('span', { class: 'mo-gl', style: { bottom } }));
+  }
   const cols = rows.map((r, i) => {
     const segs = series.map((s) => ({ s, v: r.values.get(s.id) || 0 })).filter((x) => x.v > 0);
     return h('button', {
@@ -61,10 +66,13 @@ function chart(rows, series, budget, picked, onPick) {
       segs.map(({ s, v }) => h('i', { 'data-key': s.id, class: s.hatch ? 'hatch' : null, style: { flex: `${v} 1 0`, background: s.color } }))),
     h('span', { class: 'mo-x' }, r.label.short, r.partial ? h('small', null, 'to date') : null));
   });
-  return h('div', { class: 'mo-chart' },
-    h('div', { class: 'mo-plot', style: { '--n': String(rows.length) } }, grid,
-      budget ? h('span', { class: 'mo-budget', style: { bottom: `${budget / top * 100}%` } }, h('em', null, `Budget ${f.usdShort(budget)}`)) : null,
-      h('div', { class: 'mo-cols', 'data-dense': rows.length > 7 ? '1' : null, style: { '--n': String(rows.length) } }, cols)));
+  return h('div', { class: 'mo-frame' },
+    h('div', { class: 'mo-axis', 'aria-hidden': 'true' },
+      h('div', { class: 'mo-axis-plot' }, axisTicks)),
+    h('div', { class: 'mo-chart' },
+      h('div', { class: 'mo-plot', style: { '--n': String(rows.length) } }, grid,
+        budget ? h('span', { class: 'mo-budget', style: { bottom: `${budget / top * 100}%` } }, h('em', null, `Budget ${f.usdShort(budget)}`)) : null,
+        h('div', { class: 'mo-cols', 'data-dense': rows.length > 7 ? '1' : null, style: { '--n': String(rows.length) } }, cols))));
 }
 
 export default {
@@ -80,6 +88,38 @@ export default {
     const body = h('div', { class: 'mo-body' });
     el.append(head.el, lead, state, body);
     let span = 'recent', picked = null, seen = null, scrolledKey = null;
+    let pinnedToEnd = true, boundMc = null, lastMaxScroll = 0;
+
+    function syncScroll(mc) {
+      if (!mc) return;
+      const max = Math.max(0, mc.scrollWidth - mc.clientWidth);
+      if (pinnedToEnd && max > 0) mc.scrollLeft = max;
+      lastMaxScroll = max;
+    }
+
+    const onScroll = () => {
+      if (!boundMc) return;
+      const max = Math.max(0, boundMc.scrollWidth - boundMc.clientWidth);
+      // Ignore layout-driven scroll clamps during rotation; ResizeObserver snaps those.
+      if (max !== lastMaxScroll) return;
+      if (max > 0) pinnedToEnd = boundMc.scrollLeft >= max - 4;
+    };
+
+    const resize = new ResizeObserver(() => syncScroll(boundMc));
+
+    function bindChart(mc) {
+      if (mc === boundMc) return;
+      if (boundMc) {
+        boundMc.removeEventListener('scroll', onScroll);
+        resize.unobserve(boundMc);
+      }
+      boundMc = mc || null;
+      lastMaxScroll = 0;
+      if (boundMc) {
+        boundMc.addEventListener('scroll', onScroll, { passive: true });
+        resize.observe(boundMc);
+      }
+    }
 
     function update(s) {
       const budget = budgetOf(s);
@@ -91,9 +131,9 @@ export default {
         work ? ' The billing meter has the billed amount.' : '');
       const line = feedLine(s.spendHistory, 'the monthly spend');
       patch(state, line, staleNote(s.spendHistory, nowFrom(s)));
-      if (line) { patch(body); scrolledKey = null; return; }
+      if (line) { patch(body); bindChart(null); scrolledKey = null; pinnedToEnd = true; return; }
       const months = (dataOf(s.spendHistory).months || []).filter((m) => m && m.month);
-      if (!months.length) { patch(body, stateLine('No spend is recorded yet.')); scrolledKey = null; return; }
+      if (!months.length) { patch(body, stateLine('No spend is recorded yet.')); bindChart(null); scrolledKey = null; pinnedToEnd = true; return; }
       range.el.hidden = months.length <= RECENT;
       const shown = span === 'all' ? months : months.slice(-RECENT);
       const { series, providers, rows } = buildSeries(shown);
@@ -109,14 +149,17 @@ export default {
           readout(rows[pick], series, budget)),
         legend(providers),
         h('p', { class: 'hl-note' }, 'Select a bar to see its models.'));
-      // When touch layout scrolls the month bars horizontally, start at the newest months.
+      // When touch layout scrolls the month bars horizontally, start at the newest months
+      // and keep them in view after rotating from landscape to portrait.
+      const mc = body.querySelector('.mo-chart');
       const sk = `${s.scope}|${span}|${rows.length}`;
       if (sk !== scrolledKey) {
-        const mc = body.querySelector('.mo-chart');
-        if (mc && mc.scrollWidth > mc.clientWidth) mc.scrollLeft = mc.scrollWidth;
+        pinnedToEnd = true;
         scrolledKey = sk;
       }
+      bindChart(mc);
+      syncScroll(mc);
     }
-    return { update };
+    return { update, destroy: () => { bindChart(null); resize.disconnect(); } };
   },
 };

@@ -67,10 +67,13 @@
   .mo-main { grid-template-columns: minmax(0, 1fr) 248px; column-gap: 24px; }
   .mo-read { border-left: 3px solid var(--rule-ink); padding-left: 18px; border-top: 0; padding-top: 0; }
 }
-.mo-chart { padding: 18px 0 40px 44px; }
-.mo-plot { position: relative; height: 250px; border-bottom: 3px solid var(--rule-ink); }
+.mo-frame { --mo-plot-h: 250px; display: grid; grid-template-columns: 44px minmax(0, 1fr); min-width: 0; }
+.mo-axis { padding: 18px 4px 40px 0; }
+.mo-axis-plot { position: relative; height: var(--mo-plot-h); border-bottom: 3px solid transparent; }
+.mo-y { position: absolute; right: 0; transform: translateY(50%); font: 600 11px/1 var(--text); font-style: normal; color: var(--muted); white-space: nowrap; }
+.mo-chart { padding: 18px 0 40px 4px; min-width: 0; }
+.mo-plot { position: relative; height: var(--mo-plot-h); border-bottom: 3px solid var(--rule-ink); }
 .mo-gl { position: absolute; left: 0; right: 0; border-top: 1px solid var(--hair); pointer-events: none; }
-.mo-gl em { position: absolute; right: calc(100% + 6px); top: 0; transform: translateY(-50%); font: 600 11px/1 var(--text); font-style: normal; color: var(--muted); white-space: nowrap; }
 .mo-budget { position: absolute; left: 0; right: 0; border-top: 3px dashed var(--red); z-index: 2; pointer-events: none; }
 .mo-budget em { position: absolute; right: 0; bottom: 4px; font: 800 11px/1 var(--text); font-style: normal; color: var(--red-ink); background: var(--paper); padding: 2px 4px; }
 .mo-cols { position: absolute; inset: 0; display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: clamp(3px, 1.2cqi, 12px); align-items: end; }
@@ -93,7 +96,7 @@
   /* Count from the end so the current month always keeps its label. */
   .mo-cols[data-dense] .mo-col:nth-last-child(even) .mo-x { visibility: hidden; }
   .mo-cols[data-dense] .mo-col[aria-pressed='true'] .mo-x { visibility: visible; }
-  .mo-plot { height: 210px; }
+  .mo-frame { --mo-plot-h: 210px; }
 }
 .mo-read { border-top: 3px solid var(--rule-ink); padding-top: 10px; display: grid; gap: 6px; align-content: start; }
 .mo-read-v { font: 400 34px/1 var(--display); letter-spacing: -.02em; }
