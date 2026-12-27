@@ -3,6 +3,7 @@ from bisect import bisect_left, bisect_right
 from decimal import Decimal
 from operator import itemgetter
 
+from .limit_compaction import ANCHOR_JITTER_S
 from .limit_readings import RESET_JUMP_S, _floor_to_minute_or_none as _floor, detect_resets
 from .limit_trends import downsample
 
@@ -33,7 +34,8 @@ def provider_resets(rows, *, early_only):
             continue
         # detect_resets already floors the anchor in its public event fields.
         previous = rows[bisect_left(rows, t, key=_FETCHED) - 1]
-        resets.append({**event, "early": t < previous["resets_at_epoch"]})
+        early = t < previous["resets_at_epoch"] - ANCHOR_JITTER_S
+        resets.append({**event, "early": early})
     return [e for e in resets if not early_only or e["early"]]
 
 

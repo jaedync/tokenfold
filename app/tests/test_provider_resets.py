@@ -78,19 +78,40 @@ class ProviderResetTest(TempDBTestCase):
         for index, bucket in enumerate(['five_hour', 'primary', 'secondary']):
             base = self.now - (2 - index) * 5400
             duration = WEEK_S if bucket == 'secondary' else FIVE_HOUR_S
-            # The final reset precedes expiry in the same minute. A rounded
-            # comparison would mistake it for a regular expiry.
-            for ago, pct, end in [(4500, 95, -4200), (4200, 0, 15),
-                                  (120, 70, 15), (0, 0, 7200)]:
+            # The falls precede expiry by 15, 60 and 61 seconds. The last two
+            # look identical after rounding, but only the last is early.
+            for ago, pct, end in [(4500, 95, -4185), (4200, 0, -2040),
+                                  (2400, 80, -2040), (2100, 0, 61),
+                                  (120, 70, 61), (0, 0, 7200)]:
                 self.post(base - ago, pct, base + end, bucket, duration)
             history = self.history(bucket)
             early_only = duration == FIVE_HOUR_S
             self.assertEqual(history['early_only'], early_only)
             self.assertEqual([e['early'] for e in history['resets']],
-                             [True] if early_only else [False, True])
-            self.assertEqual(history['summary']['reset_count'], 1 if early_only else 2)
+                             [True] if early_only else [False, False, True])
+            self.assertEqual(history['summary']['reset_count'], 1 if early_only else 3)
             self.assertEqual(self.trajectory(bucket)['resets'],
                              [e['at_epoch'] for e in history['resets']])
+
+    def test_routine_expiries_keep_peaks_without_adding_five_hour_markers(self):
+        key = ('personal', 'codex', 'five_hour')
+        windows = 144
+        start = self.now // 60 * 60 - windows * FIVE_HOUR_S
+        with write_txn(self.conn):
+            for i in range(windows):
+                base = start + i * FIVE_HOUR_S
+                for minute in range(0, 300, 5):
+                    pct = 95 if minute >= 270 else minute / 15
+                    write_reading(self.conn, key, base + minute * 60, pct,
+                                  base + FIVE_HOUR_S, 'test')
+        with patch('app.provider_limit_api.time.time', return_value=start + windows * FIVE_HOUR_S):
+            history = self.history('five_hour', hours=720)
+        self.assertEqual(history['resets'], [])
+        self.assertEqual(history['summary']['reset_count'], 0)
+        self.assertLessEqual(len(history['series']), 400)
+        peaks = {(r['fetched_epoch'] - start) // FIVE_HOUR_S for r in history['series']
+                 if r['utilization'] == 95}
+        self.assertEqual(len(peaks), windows)
 
     def test_downsample_only_after_summary_and_detection_and_keep_gap_edges(self):
         key = ('personal', 'codex', 'secondary')

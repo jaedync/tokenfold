@@ -41,11 +41,14 @@ def provider_limit_history(provider: str, bucket: str, scope: str | None = None,
     # Use one earlier poll to detect the first in-range reset, not as a
     # chart point. Respect retention even before the next daily sweep.
     use_previous = previous and previous["fetched_epoch"] >= now - HOURS_MAX * 3600
-    resets = provider_resets([previous, *rows] if use_previous else rows, early_only=early_only)
+    # The sampler needs both sides of routine expiries to retain window peaks,
+    # even when the chart only marks early resets.
+    all_resets = provider_resets([previous, *rows] if use_previous else rows, early_only=False)
+    resets = [e for e in all_resets if e["early"]] if early_only else all_resets
     return {
         "scope": effective, "provider": provider, "bucket": bucket, "hours": hours,
         "early_only": early_only,
-        "series": history_series(rows, resets),
+        "series": history_series(rows, all_resets),
         "resets": floor_reset_events(resets),
         "summary": {
             "count": len(rows), "reset_count": len(resets),
