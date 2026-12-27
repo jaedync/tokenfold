@@ -26,9 +26,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 # byte-identical to _iso_to_epoch — consolidated onto the one copy).
 from .limit_windows import _iso_to_epoch, _scrub_to_minute_or_none
 from .auth import require_dashboard_auth
+from .limit_compaction import (ANCHOR_JITTER_S, HISTORY_HEARTBEAT_S, RETENTION_DAYS,
+                               can_move_tail)
 from .db import get_conn, read_conn, write_txn
 from .usage_buckets import normalize_usage_buckets
 from .quota_history import active_history_source, history_source_filter
+from .provider_history import maintain_history
 from .claude_usage import MANAGED_SOURCE
 
 router = APIRouter()
@@ -44,21 +47,6 @@ RESET_JUMP_S = 1200    # resets_at forward jump > 2x the 600s poll interval
 # was vacuously true for any utilization_before < 10, so low-utilization
 # grants could never survive the filter (2026-07-09 incident).
 RESET_RECOVERY_FRACTION = 0.8
-
-# Run compaction (managed source only). A fixed-cadence collector repeats the
-# same reading all day, so a flat run keeps its first row, one row per
-# heartbeat, and a tail row that moves forward to the latest poll. Legacy
-# sources are read merged with each other, so they are never compacted. The heartbeat equals the 600s poll cadence
-# the heuristics above were tuned on, so flat periods are never sparser than
-# that design. OAuth resets_at varies by sub-second amounts between fetches;
-# the jitter tolerance is far below RESET_JUMP_S, so no jump can hide in a run.
-HISTORY_HEARTBEAT_S = 600
-ANCHOR_JITTER_S = 60.0
-
-# F7: 400 days (was 90) — the spend-history window chart derives peak-%
-# per limit window from these rows, so retention IS the chart's horizon.
-# Volume stays trivial: ~450 rows/day => ~180k rows/400d.
-RETENTION_DAYS = 400
 
 HOURS_DEFAULT = 168   # one weekly window
 HOURS_MAX = 9600      # 400 days — matches retention, larger asks are noise
@@ -130,14 +118,6 @@ def record_limit_readings(conn, usage_dict, fetched_epoch, source, *, strict=Fal
         log("record_limit_readings failed (source=%s): %s", source, e)
 
 
-def _same_reading(util, reset, row):
-    if util != row[2]:
-        return False
-    if reset is None or row[3] is None:
-        return reset is None and row[3] is None
-    return abs(reset - row[3]) <= ANCHOR_JITTER_S
-
-
 def _write_reading(conn, fetched_epoch, source, bucket, *, compact):
     """Insert one reading, or move a flat run's tail forward to it.
 
@@ -149,15 +129,13 @@ def _write_reading(conn, fetched_epoch, source, bucket, *, compact):
     util, raw = bucket["utilization"], bucket["resets_at"]
     reset = _iso_to_epoch(raw)
     tail = conn.execute(
-        "SELECT id, fetched_epoch, utilization, resets_at_epoch FROM limit_readings "
+        "SELECT fetched_epoch, utilization, resets_at_epoch, id FROM limit_readings "
         "WHERE bucket=? AND source=? ORDER BY fetched_epoch DESC, id DESC LIMIT 2",
         (bucket["key"], source)).fetchall() if compact else []
-    if (len(tail) == 2 and fetched_epoch > tail[0][1]
-            and fetched_epoch - tail[1][1] <= HISTORY_HEARTBEAT_S
-            and all(_same_reading(util, reset, row) for row in tail)):
+    if can_move_tail(tail, fetched_epoch, util, reset):
         conn.execute(
             "UPDATE limit_readings SET fetched_epoch=?, resets_at=?, resets_at_epoch=? "
-            "WHERE id=?", (fetched_epoch, raw, reset, tail[0][0]))
+            "WHERE id=?", (fetched_epoch, raw, reset, tail[0][3]))
         return
     conn.execute(
         "INSERT INTO limit_readings(fetched_epoch, source, bucket, "
@@ -440,13 +418,14 @@ def corroborated_resets(conn, bucket, since_epoch, *, until_epoch=None,
 def prune_limit_readings(conn, now_epoch=None):
     """Delete readings older than RETENTION_DAYS. Returns rows deleted."""
     now = time.time() if now_epoch is None else now_epoch
+    cutoff = now - RETENTION_DAYS * 86400
     with write_txn(conn) as conn:
-        cur = conn.execute(
-            "DELETE FROM limit_readings WHERE fetched_epoch < ?",
-            (now - RETENTION_DAYS * 86400,))
-    if cur.rowcount:
-        log("pruned %d readings older than %dd", cur.rowcount, RETENTION_DAYS)
-    return cur.rowcount
+        removed = conn.execute(
+            "DELETE FROM limit_readings WHERE fetched_epoch < ?", (cutoff,)).rowcount
+        removed += maintain_history(conn, now, cutoff)
+    if removed:
+        log("pruned %d readings older than %dd", removed, RETENTION_DAYS)
+    return removed
 
 
 @router.get("/api/limit-history",

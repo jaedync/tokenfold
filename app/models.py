@@ -182,7 +182,7 @@ class AntigravityIngestResponse(BaseModel):
 
 
 class ProviderLimitWindow(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     key: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_-]+$")
     label: str = Field(min_length=1, max_length=64)
@@ -192,7 +192,7 @@ class ProviderLimitWindow(BaseModel):
 
 
 class ProviderLimitSnapshot(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
     provider: Literal["codex", "opencode-go", "opencode-zen", "google-ai-ultra"]
     observed_at_epoch: float | None = Field(default=None, ge=0, le=10**11)
@@ -200,6 +200,12 @@ class ProviderLimitSnapshot(BaseModel):
     # The provider's own plan label ("plus", "enterprise", ...), shown as-is
     # and useful for spotting a misclassified machine at a glance.
     plan: str | None = Field(default=None, max_length=32, pattern=r"^[a-z0-9_-]+$")
+
+    @model_validator(mode="after")
+    def distinct_windows(self):
+        if len({w.key for w in self.windows}) != len(self.windows):
+            raise ValueError("duplicate provider window")
+        return self
 
 
 class AntigravityLimitWindow(BaseModel):

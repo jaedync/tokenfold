@@ -1,0 +1,44 @@
+{
+ "scope": "personal",
+ "provider": "codex",
+ "bucket": "secondary",
+ "hours": 720,
+ "series": [
+  {
+   "fetched_epoch": 1791522000.0,
+   "utilization": 12,
+   "resets_at_epoch": 1792126800.0
+  },
+  {
+   "fetched_epoch": 1791694800.0,
+   "utilization": 90,
+   "resets_at_epoch": 1792126800.0
+  },
+  {
+   "fetched_epoch": 1791781200.0,
+   "utilization": 0,
+   "resets_at_epoch": 1792126800.0
+  },
+  {
+   "fetched_epoch": 1791954000.0,
+   "utilization": 25,
+   "resets_at_epoch": 1792126800.0
+  }
+ ],
+ "resets": [
+  {
+   "bucket": "secondary",
+   "at_epoch": 1791781200.0,
+   "utilization_before": 90,
+   "utilization_after": 0,
+   "resets_at_epoch_before": 1792126800.0,
+   "resets_at_epoch_after": 1792126800.0
+  }
+ ],
+ "summary": {
+  "count": 4,
+  "reset_count": 1,
+  "peak_pct": 90,
+  "latest_pct": 25
+ }
+}

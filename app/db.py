@@ -71,7 +71,34 @@ CREATE TABLE IF NOT EXISTS daily_summary (
 );
 """
 
-SCHEMA = """
+# A single B-tree orders each stream and enforces one row per observation.
+# A rowid plus a unique index would store the long stream key twice.
+PROVIDER_HISTORY_DDL = """
+CREATE TABLE IF NOT EXISTS provider_limit_readings (
+    scope           TEXT NOT NULL CHECK(scope IN ('personal', 'enterprise')),
+    provider        TEXT NOT NULL,
+    bucket          TEXT NOT NULL,
+    fetched_epoch   REAL NOT NULL CHECK(fetched_epoch > 0),
+    utilization     REAL NOT NULL CHECK(utilization BETWEEN 0 AND 100),
+    resets_at_epoch REAL,
+    source_machine  TEXT,
+    PRIMARY KEY (scope, provider, bucket, fetched_epoch)
+) WITHOUT ROWID;
+
+-- A rowid table lets a packed day use most of a 4 KiB leaf. WITHOUT ROWID
+-- spills payloads over about 1 KiB into a separate overflow page per day.
+CREATE TABLE IF NOT EXISTS provider_limit_days (
+    scope           TEXT NOT NULL CHECK(scope IN ('personal', 'enterprise')),
+    provider        TEXT NOT NULL,
+    bucket          TEXT NOT NULL,
+    day_epoch       INTEGER NOT NULL,
+    readings        INTEGER NOT NULL,
+    payload         BLOB NOT NULL,
+    PRIMARY KEY (scope, provider, bucket, day_epoch)
+);
+"""
+
+SCHEMA = PROVIDER_HISTORY_DDL + """
 CREATE TABLE IF NOT EXISTS events (
     uuid              TEXT PRIMARY KEY,
     type              TEXT NOT NULL,

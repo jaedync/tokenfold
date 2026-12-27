@@ -37,6 +37,30 @@ const frames = page => page.evaluate(async () => { for (let i = 0; i < 3; i += 1
       await context.close();
     });
 
+    await check('history: select a provider and return to Claude', async () => {
+      const {page, errors, context, fixtures} = await open(browser, {
+        viewport: {width: 393, height: 659}, hasTouch: true, isMobile: true,
+        url: '/next?mock=1&scope=personal#history',
+      });
+      await page.waitForSelector('.wc');
+      const pick = page.locator('.ph-pick summary');
+      assert.equal(await pick.count(), 1);
+      assert.equal(fixtures.includes('provider-limit-history'), false);
+      await pick.tap();
+      await page.tap('[data-stream="codex:secondary"]');
+      await page.waitForSelector('.ph-plot');
+      assert.match(await text(page, '.p-history-windows'), /90.0% to 0.0%/);
+      assert.equal(await page.locator('.ph-reset').count(), 1);
+      assert.equal(await page.locator('.wc').count(), 0);
+      assert.equal(await sideways(page), false);
+      await pick.tap();
+      await page.tap('[data-stream="claude"]');
+      await page.waitForSelector('.wc');
+      assert.equal(await page.locator('.ph-plot').count(), 0);
+      assert.deepEqual(errors, []);
+      await context.close();
+    });
+
     await check('history: the 5-hour tab loads its own feed and caps the cards', async () => {
       const {page, errors, context, fixtures} = await open(browser, {viewport: {width: 1024, height: 768}, url: '/next?mock=1&scope=personal#history'});
       await page.waitForSelector('.wc');

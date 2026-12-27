@@ -101,5 +101,11 @@
    "usd": 1212.6,
    "usd_per_point": 12.9
   }
+ ],
+ "provider_streams": [
+  {
+   "provider": "codex",
+   "bucket": "secondary"
+  }
  ]
 }

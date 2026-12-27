@@ -95,6 +95,27 @@ Use `journalctl --user -u tokenfold-antigravity.service` to check the reporter. 
 
 In the personal scope, see **All windows** on **Runway** for the Antigravity limits. Gemini shows an estimated API-equivalent capacity when the poller has a calibration. Claude/GPT shows percentages only. See **Ledger** for recorded spend at list price.
 
+### Provider limit history
+
+On **Runway**, select a long window in **All windows** to see the readings and reset markers.
+On **History**, select a provider in **Limit windows** to see the last 30 days.
+
+Tokenfold keeps 400 days of history for each scope, provider, and window key.
+It keeps both ends of a flat period and one reading per 10 minutes during regular polls.
+Reports with an observation time supply the history. Older reporters can update the live gauge with a receipt time.
+The daily task packs closed UTC days without rounding the readings.
+The API detects resets before it rounds times down to whole minutes.
+
+To import personal Antigravity history, use a copy of the log and an explicit SQLite file.
+Run this command from the repository root:
+
+```sh
+python -m migrate.import_agy_quota_history --jsonl history.jsonl --db quota.db --scope personal --machine quota --dry-run
+```
+
+Check the counts. Remove `--dry-run` to insert the missing readings.
+The importer preserves existing values at matching times and leaves the live snapshots unchanged.
+
 ### Client Environment Variables
 
 | Variable | Default | Description |
@@ -228,6 +249,7 @@ Claude Code CLI  ->  ~/.claude/projects/**/*.jsonl
 | `POST` | `/api/usage` | `X-API-Key` | Push Anthropic OAuth usage/quota data (Claude-only; not Pi) |
 | `POST` | `/api/usage/claude` | `X-API-Key` | Personal Claude quota observed through Meridian (Pi reporter and `quota-collector`) |
 | `POST` | `/api/provider-usage` | `X-API-Key` | Merge best-effort Codex/OpenCode quota snapshots from Pi, filed under the reporter's `account_class` (work = enterprise scope, personal = personal scope) |
+| `GET` | `/api/provider-limit-history` | Basic | Read one provider window. Use `scope`, `provider`, `bucket` and `hours` (default 168, maximum 9600). Use the exact window key from `/api/runway`. |
 | `POST` | `/api/notify` | `Bearer` | Notification relay to Home Assistant |
 | `GET` | `/health` | No | Health check |
 

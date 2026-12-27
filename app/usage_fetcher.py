@@ -18,7 +18,7 @@ from pathlib import Path
 import httpx
 
 from .config import CLAUDE_CREDENTIALS_PATH
-from .db import get_conn
+from .db import background_write, get_conn
 from .version import get_claude_code_version
 
 _log = logging.getLogger("tokenfold.usage_fetcher")
@@ -147,19 +147,16 @@ _last_prune_epoch: float = 0.0
 
 
 def _maybe_prune_limit_readings(now: float) -> bool:
-    """Prune limit_readings at most once per LIMIT_PRUNE_INTERVAL_S.
-
-    Placement here is compliance-safe: on enterprise-locked instances this
-    fetcher never runs (should_run) AND the ingest history write is gated,
-    so no limit_readings rows accumulate there to need pruning.
-    """
+    """Run retention once a day, including on provider-only instances."""
     global _last_prune_epoch
     if now - _last_prune_epoch < LIMIT_PRUNE_INTERVAL_S:
         return False
     _last_prune_epoch = now
     try:
         from .limit_readings import prune_limit_readings
-        prune_limit_readings(get_conn(), now_epoch=now)
+        with background_write() as conn:
+            if conn is not None:
+                prune_limit_readings(conn, now_epoch=now)
     except Exception as e:
         log("Error pruning limit readings: %s", e)
     return True

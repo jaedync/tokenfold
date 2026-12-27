@@ -24,7 +24,7 @@ from .month_trajectory import month_points, month_split
 from .monthly_budget import monthly_budget_block
 from .provider_usage import provider_usage_block
 from .providers import window_id_pattern
-from .runway_history import claude_trajectory, window_history
+from .runway_history import claude_trajectory, provider_trajectory, window_history
 from .runway_rules import binding, verdict, waitable
 from .runway_windows import (budget_block, claude_windows, month_window,
                              provider_windows)
@@ -93,31 +93,19 @@ def _personal_limits_allowed(effective):
     return effective == "personal" and cfg.LOCKED_SCOPE != "enterprise"
 
 
-def _bounds_only(conn, effective, provider, now, window_id):
-    """Provider windows keep no per-poll history: only their bounds are
-    known, so points and resets stay empty. The month meter has its billing
-    readings (app/month_trajectory.py)."""
-    if provider == "claude":
-        block = (monthly_budget_block(conn, now)
-                 if effective == "enterprise" else None)
-        windows = [month_window(block, now)] if block else []
-        if block and window_id == "claude:month":
-            w = windows[0]
-            points = month_points(conn, w["window_start"], block["month"],
-                                  block["budget_usd"], now)
-            return {"points": points,
-                    "split": month_split(w["window_start"], points,
-                                         block["budget_usd"]),
-                    "resets": [], "start": w["window_start"],
-                    "end": w["resets_at"]}
-    else:
+def _other_trajectory(conn, effective, provider, now, window_id):
+    if provider != "claude":
         windows = provider_windows(provider_usage_block(
             effective, now, conn=conn, include_costs=False), now)
-    w = next((w for w in windows if w["id"] == window_id), None)
-    if w is None:
+        w = next((w for w in windows if w["id"] == window_id), None)
+        return provider_trajectory(conn, effective, w, now) if w else None
+    block = monthly_budget_block(conn, now) if effective == "enterprise" else None
+    if not block:
         return None
-    return {"points": [], "resets": [], "start": w["window_start"],
-            "end": w["resets_at"]}
+    w = month_window(block, now)
+    points = month_points(conn, w["window_start"], block["month"], block["budget_usd"], now)
+    return {"points": points, "resets": [], "start": w["window_start"], "end": w["resets_at"],
+            "split": month_split(w["window_start"], points, block["budget_usd"])}
 
 
 EMPTY_TRAJECTORY = {"points": [], "resets": [], "start": None, "end": None}
@@ -143,7 +131,7 @@ def _trajectory_body(effective, provider, key, window_id):
     with read_conn(snapshot=True) as conn:
         if provider == "claude" and key != "month":
             return claude_trajectory(conn, key, now)
-        return _bounds_only(conn, effective, provider, now, window_id)
+        return _other_trajectory(conn, effective, provider, now, window_id)
 
 
 @router.get("/api/runway/trajectory",
@@ -152,7 +140,7 @@ async def runway_trajectory(window: str = Query(...),
                             scope: Optional[str] = Query(default=None)):
     """{points: [[t, pct]], resets: [t], start, end, window} for the current window.
 
-    resets are the 5 h window boundaries inside a long Claude window.
+    Resets mark provider meter changes or the 5 h boundaries in a long Claude window.
     """
     effective = _resolve_scope(scope)
     if not _WINDOW_ID_RE.fullmatch(window or ""):

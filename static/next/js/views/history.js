@@ -20,6 +20,14 @@ export default {
       endpoint: 'windowHistory5h', bump: true,
       params: (s) => (personal(s) && s.historyBucket === 'five_hour' ? { bucket: 'five_hour' } : null),
     },
+    providerHistory: {
+      endpoint: 'providerHistory', bump: true, intervalMs: 120000,
+      params: (s) => {
+        if (!personal(s) || !s.historyStream || s.historyStream === 'claude') return null;
+        const [provider, bucket] = s.historyStream.split(':');
+        return { provider, bucket, hours: 720 };
+      },
+    },
     spendHistory: { endpoint: 'spendHistory', bump: true },
     // The meter lives in the cached /api/stats payload; only the work scope reads it.
     stats: { endpoint: 'stats', bump: true, params: (s) => (personal(s) ? null : {}) },

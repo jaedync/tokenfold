@@ -26,6 +26,7 @@ export const ENDPOINTS = Object.freeze({
   // Cold after a restart until the prewarm has run: one week of events per
   // ended window. Wait for it instead of failing at TIMEOUT_MS.
   windowHistory: { path: '/api/window-history', fixture: 'window-history', timeoutMs: SLOW_TIMEOUT_MS },
+  providerHistory: { path: '/api/provider-limit-history', fixture: 'provider-limit-history' },
   // History and Lab (existing endpoints of the classic dashboard).
   windowHistory5h: { path: '/api/window-history', fixture: 'window-history-5h', timeoutMs: SLOW_TIMEOUT_MS },
   spendHistory: { path: '/api/spend-history', fixture: 'spend-history', work: true },

@@ -49,12 +49,14 @@ const roundUp = (v, step) => Math.ceil(v / step) * step;
 // over the highest line in the frame; the limit (100%) shows when near.
 function dayRange(w, pts, x0, x1, now) {
   const p = w.pace || {};
-  const first = pts.find((q) => q[0] >= x0) || pts[pts.length - 1];
-  const yMin = first ? Math.max(0, Math.floor((first[1] - 4) / 5) * 5) : 0;
+  // A grant can take the meter below the first point in the visible range.
+  const visible = pts.filter(([t]) => t >= x0 && t <= x1).map(([, v]) => v);
+  const low = Math.min(...visible, w.pct ?? 0);
+  const yMin = Math.max(0, Math.floor((low - 4) / 5) * 5);
   const tops = [w.pct, along(w.window_start, 0, w.resets_at, 100, x1)];
   if (!f.missing(p.projected_pct) && !f.missing(w.pct)) tops.push(along(now, w.pct, w.resets_at, p.projected_pct, x1));
   if (!f.missing(w.tight_epoch) && w.tight_epoch <= x1) tops.push(100);
-  const top = Math.max(...tops.filter((v) => !f.missing(v)), ...pts.filter((q) => q[0] >= x0).map((q) => q[1]));
+  const top = Math.max(...tops.filter((v) => !f.missing(v)), ...visible);
   const yMax = top >= 75 ? 100 : Math.min(100, Math.max(yMin + 20, roundUp(top + 5, 5)));
   return [yMin, yMax];
 }
@@ -126,7 +128,7 @@ function model(s, zoom) {
   return {
     w, now, pts, layers, month, x0, x1, yMin, yMax, budget, day, cut: x1 < w.resets_at, knownStart, answered: Boolean(answer),
     cur: w.pct, projected: p.projected_pct, tight: w.tight_epoch,
-    reaches: p.reaches_100_epoch, resets: (traj.resets || []).filter((t) => t > x0 && t <= now),
+    reaches: p.reaches_100_epoch, resets: (traj.resets || []).filter((t) => t >= x0 && t <= Math.min(now, x1)),
     yFmt: (v) => (month && budget ? f.usdShort(v / 100 * budget) : `${Math.round(v)}%`),
   };
 }
@@ -196,7 +198,7 @@ export default {
     let colors = null;
     const zoomFor = (s) => picked || autoZoom(bindingWindow(dataOf(s.runway), s.pin), nowFrom(s));
     const head = panelHead('Trajectory');
-    const seg = segmented('Chart range', [['window', 'Window'], ['day', 'Last 24 h']], 'window', (z) => { picked = z; redraw(); });
+    const seg = segmented('Chart range', [['window', 'Window'], ['day', 'Last 24 h']], 'window', (z) => { picked = z; redraw(); if (m) chrome(); });
     seg.el.classList.add('zoom');
     head.el.append(seg.el);
     el.setAttribute('aria-labelledby', head.id);
@@ -412,7 +414,7 @@ export default {
       m = model(lastState, zoom);
       if (!m) return;
       // A 5 s poll that changed nothing on the chart must not reset a hover readout.
-      const key = JSON.stringify([zoom, m.yMin, m.yMax, m.cur, m.projected, m.tight, m.reaches, m.pts.length, m.pts.at(-1), m.x0, m.x1, Math.floor(m.now / 30),
+      const key = JSON.stringify([zoom, m.yMin, m.yMax, m.cur, m.projected, m.tight, m.reaches, m.w.id, m.pts, m.resets, m.x0, m.x1, Math.floor(m.now / 30),
         m.layers && m.layers.map((l) => [l.name, l.v.at(-1)])]);
       if (!force && key === drawnKey) return;
       drawnKey = key;
@@ -436,17 +438,19 @@ export default {
       const seen = (l) => Math.max(...l.v) >= LEGEND_MIN_PCT;
       const rest = m.layers ? m.layers.find((l) => l.unrecorded) : null;
       const showRest = Boolean(rest && seen(rest));
+      const resetLabel = w.provider === 'claude' || !m.resets.length
+        ? 'Reset' : `Last reset ${f.dayClock(m.resets.at(-1))}`;
       const items = m.month
         ? [[m.layers ? 'line' : 'area', 'Billed'],
           ...models.filter(seen).map((l) => ['swatch', l.name, colors.color(l.name).fill]),
           ...(showRest ? [['hatch', UNRECORDED]] : []),
           ...(hasProj ? [['proj', 'Forecast at month end']] : [])]
         : [['area', 'Used'], ...(m.knownStart ? [['pace', 'Even pace']] : []), ...(hasProj ? [['proj', 'Forecast at reset']] : []),
-          ...(hasTight ? [['tight', `At the ${w.kind === 'short' ? '1-hour' : '6-hour'} rate`]] : []), ...(m.resets.length ? [['reset', 'Reset']] : [])];
+          ...(hasTight ? [['tight', `At the ${w.kind === 'short' ? '1-hour' : '6-hour'} rate`]] : []), ...(m.resets.length ? [['reset', resetLabel]] : [])];
       patch(legend, items.map(([cls, t, fill]) => h('span', { class: 'lg', 'data-key': `${cls}:${t}` },
         h('i', { class: cls, style: fill ? { background: fill } : null }), t)));
       const noHistory = !m.pts.length;
-      setText(empty, noHistory && m.answered ? 'This window has no reading history. The chart shows the forecast only.'
+      setText(empty, noHistory && m.answered ? 'No readings for this window.'
         : m.yMax < 100 ? 'The limit (100%) is above this 24 h view.' : '');
       empty.hidden = !empty.textContent;
       setText(note, m.month

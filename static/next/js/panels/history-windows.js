@@ -6,6 +6,7 @@ import * as f from '../format.js';
 import { dataOf, nowFrom } from '../select.js';
 import { feedLine, feedStatus, staleNote, stateLine, loadingLine } from '../panel.js';
 import { median, changed } from './history-common.js';
+import { providerOptions, renderProvider } from './history-provider.js';
 
 const BUCKETS = [['seven_day', '7-day'], ['five_hour', '5-hour']];
 const FEED = { seven_day: 'windowHistory', five_hour: 'windowHistory5h' };
@@ -90,7 +91,15 @@ export default {
     el.setAttribute('aria-labelledby', head.id);
     const seg = segmented('Window length', BUCKETS, ctx.store.get().historyBucket || 'seven_day',
       (v) => ctx.store.set('historyBucket', v));
-    head.el.append(seg.el);
+    const pick = h('details', { class: 'ph-pick' });
+    pick.addEventListener('click', (event) => {
+      const button = event.target.closest('[data-stream]');
+      if (!button) return;
+      pick.open = false;
+      ctx.store.set('historyStream', button.dataset.stream);
+      pick.querySelector('summary').focus();
+    });
+    head.el.append(pick, seg.el);
     const lead = h('p', { class: 'panel-sub hl-lead' });
     const state = h('div');
     const body = h('div', { class: 'wbody' });
@@ -103,13 +112,20 @@ export default {
     function update(s) {
       const bucket = s.historyBucket || 'seven_day';
       const feed = s[FEED[bucket]];
-      const key = [feed, s.scope, bucket, showAll];
+      const key = [feed, s.scope, bucket, showAll, s.windowHistory, s.historyStream, s.providerHistory, s.runway];
       if (!changed(seen, key)) return;
       seen = key;
       seg.select(bucket);
       // Work usage has no limit windows (the billing meter panel is its limit).
       el.hidden = s.scope === 'enterprise';
       if (el.hidden) return;
+      const stream = providerOptions(pick, s);
+      seg.el.hidden = Boolean(stream);
+      if (stream) {
+        setText(lead, 'Last 30 days');
+        renderProvider(state, body, s, stream);
+        return;
+      }
       setText(lead, `Each card is one ended Claude ${bucket === 'five_hour' ? '5-hour' : '7-day'} window: its peak, whether it hit the limit, and its spend. Spend counts the Claude requests inside the window; per point divides it by the points used.`);
       const line = windowsLine(feed);
       patch(state, line, staleNote(feed, nowFrom(s)));

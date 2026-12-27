@@ -15,14 +15,13 @@ from datetime import datetime, timezone
 from .db import get_conn, write_txn
 from .event_dedupe import not_pi_copy
 from .providers import ANTIGRAVITY_PROVIDERS, PROVIDER_EVENT_IDS
-from .quota_freshness import fresh_observation, quota_window_valid
+from .provider_history import reading_tail, write_reading
+from .quota_freshness import (MAX_CLOCK_SKEW_S, MAX_OBSERVATION_AGE_S, fresh_observation,
+                              quota_window_valid)
 from .usage_pace import FIVE_HOUR_S, WEEK_S, usage_pace
 
 META_KEY = "provider_usage"
-MAX_SNAPSHOT_AGE_S = 24 * 3600
-# A bad client clock must not create an effectively immortal snapshot that
-# rejects every later, correctly timestamped one.
-MAX_CLOCK_SKEW_S = 300
+MAX_SNAPSHOT_AGE_S = MAX_OBSERVATION_AGE_S
 _PROVIDER_EVENT_IDS = PROVIDER_EVENT_IDS
 # Core month-cost keys always returned (even at 0) for API backwards compatibility;
 # additional reportable providers appear once they have non-zero month spend.
@@ -68,19 +67,52 @@ def _merge_snapshot(providers, limit, machine, now):
     """Return ``providers`` with one snapshot merged in, newest observation wins."""
     data = limit.model_dump(exclude_none=True)
     provider = data["provider"]
-    observed = data.get("observed_at_epoch") or now
-    if provider in ANTIGRAVITY_PROVIDERS and not (
-            -MAX_CLOCK_SKEW_S <= now - observed <= MAX_SNAPSHOT_AGE_S):
+    observed = data.get("observed_at_epoch", now)
+    if not (observed > 0 and -MAX_CLOCK_SKEW_S <= now - observed <= MAX_SNAPSHOT_AGE_S):
         return providers
-    if observed > now + MAX_CLOCK_SKEW_S:
-        observed = now
     previous = providers.get(provider) or {}
-    if observed < previous.get("observed_at_epoch", 0):
+    # A legacy report has a receipt time, not a verified observation time.
+    # It may update the live gauge, but cannot displace a fresh dated report.
+    receipt_only = "observed_at_epoch" not in data
+    last = 0 if previous.get("receipt_only") else previous.get("observed_at_epoch", 0)
+    if receipt_only and last and now - last <= MAX_SNAPSHOT_AGE_S:
         return providers
-    # A calibration may update latest.json without a new quota observation.
-    # Accept changed data at the same timestamp, but do not write exact replays.
+    if observed < last:
+        return providers
+    # Calibration and plan changes do not constitute a new meter reading.
+    if observed == last and _measurements(data) != _measurements(previous):
+        return providers
     current = {**data, "observed_at_epoch": observed, "machine": machine}
+    if receipt_only:
+        current["receipt_only"] = True
     return providers if current == previous else {**providers, provider: current}
+
+
+def _measurements(snapshot):
+    return {w["key"]: (w["pct"], w.get("resets_at_epoch"), w.get("window_seconds"))
+            for w in snapshot.get("windows", [])}
+
+
+def _record_windows(conn, scope, snapshot):
+    # A backfill can precede the first live snapshot. Check all buckets before
+    # writing any of them so an older report cannot split the snapshot.
+    if snapshot.get("receipt_only"):
+        return True
+    observed = snapshot["observed_at_epoch"]
+    pending = []
+    for w in snapshot["windows"]:
+        reset = w.get("resets_at_epoch")
+        key = scope, snapshot["provider"], w["key"]
+        tail = reading_tail(conn, key)
+        if tail and observed <= tail[0][0]:
+            if (observed, w["pct"], reset) != tail[0][:3]:
+                return False
+            continue
+        if reset is None or reset > observed:
+            pending.append((key, w["pct"], reset, tail))
+    for key, pct, reset, tail in pending:
+        write_reading(conn, key, observed, pct, reset, snapshot["machine"], tail=tail)
+    return True
 
 
 def store_provider_usage(machine, account_class, limits, now=None):
@@ -94,7 +126,9 @@ def store_provider_usage(machine, account_class, limits, now=None):
         scopes = _load_scopes(conn)
         previous = providers = scopes.get(scope, {})
         for limit in limits:
-            providers = _merge_snapshot(providers, limit, machine, now)
+            merged = _merge_snapshot(providers, limit, machine, now)
+            if merged is not providers and _record_windows(conn, scope, merged[limit.provider]):
+                providers = merged
         if providers != previous:
             scopes[scope] = providers
             conn.execute(

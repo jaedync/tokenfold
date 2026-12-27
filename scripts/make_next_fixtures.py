@@ -51,7 +51,7 @@ def window(provider, key, label, kind, window_s, pct, resets_at, h1, h6, usd_spe
     tight = tight_epoch(pace.get("pace_state"), eta, resets_at)
     burn = {"h1": h1, "h6": h6}
     if provider != "claude":
-        # Provider snapshots keep no reading history: no burn, no TIGHT (be-runway).
+        # Provider forecasts use the reported pace, not the Claude burn fit.
         tight, burn = None, None
     reaches = pace.get("reaches_100_epoch")
     per_point = usd_spent / pct if usd_spent is not None and pct else None
@@ -378,7 +378,21 @@ def window_history_payload():
                         "granted_resets": granted, "usd": round(peak * per_point, 1),
                         "usd_per_point": per_point})
         end = start
-    return {"windows": list(reversed(windows))}
+    return {"windows": list(reversed(windows)),
+            "provider_streams": [{"provider": "codex", "bucket": "secondary"}]}
+
+
+def provider_history_payload():
+    reset = at(10, 12)
+    series = [{"fetched_epoch": at(10, day), "utilization": pct,
+               "resets_at_epoch": at(10, 16)}
+              for day, pct in [(9, 12), (11, 90), (12, 0), (14, 25)]]
+    return {"scope": "personal", "provider": "codex", "bucket": "secondary", "hours": 720,
+            "series": series,
+            "resets": [{"bucket": "secondary", "at_epoch": reset, "utilization_before": 90,
+                        "utilization_after": 0, "resets_at_epoch_before": at(10, 16),
+                        "resets_at_epoch_after": at(10, 16)}],
+            "summary": {"count": 4, "reset_count": 1, "peak_pct": 90, "latest_pct": 25}}
 
 
 def main():
@@ -395,6 +409,7 @@ def main():
     write("limit-rate", limit_rate_payload())
     write("limit-rate-work", limit_rate_unavailable())
     write("window-history", window_history_payload())
+    write("provider-limit-history", provider_history_payload())
     # ledger.json and session.json: scripts/make_next_fixtures_ledger.py
     assert not math.isnan(personal["windows"][0]["usd_left"])
 

@@ -1833,6 +1833,10 @@ def _run_periodic_sweep():
     try:
         from .db import shutting_down
         if not shutting_down():
+            # A scope lock disables the OAuth loop, but work quotas still expire.
+            from . import usage_fetcher
+            if not usage_fetcher.should_run():
+                usage_fetcher._maybe_prune_limit_readings(_time.time())
             checkpoint_wal()
     except Exception:
         logger.warning("hourly WAL checkpoint failed", exc_info=True)

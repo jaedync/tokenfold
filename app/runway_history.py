@@ -13,7 +13,9 @@ import time
 
 from . import db
 from .cost_windows import compute_window_cost, compute_window_cost_by_model
-from .limit_readings import RESET_JUMP_S, persistent_resets
+from .limit_readings import (RESET_JUMP_S, _floor_to_minute_or_none as _floor,
+                             detect_resets, floor_reset_events, persistent_resets)
+from .provider_history import history_rows, previous_reading
 from .limit_trends import downsample
 from .limit_windows import _bucket_window_start, _iso_to_epoch
 from .quota_history import active_history_source, history_source_filter
@@ -29,10 +31,6 @@ MAX_WINDOWS = 60       # newest past windows served; bounds the cost queries
 # was offline pushes its backlog), so it may stay cached much longer than
 # the 30 s of live feeds.
 _window_cost_cache = ReadCache(ttl=3600, max_entries=4096)
-
-
-def _floor(epoch):
-    return None if epoch is None else (epoch // 60) * 60.0
 
 
 def window_seconds(bucket):
@@ -65,6 +63,46 @@ def claude_snapshot(conn):
 
 
 # ── trajectory ───────────────────────────────────────────────────────────
+
+def _sample_provider_points(rows, resets):
+    # uPlot needs increasing x values. Collapse only display points, after reset
+    # detection, and preserve the edges of a drop even on a dense chart.
+    by_minute = {_floor(r["fetched_epoch"]): r["utilization"] for r in rows}
+    points = [[t, pct] for t, pct in by_minute.items()]
+    if len(points) <= TRAJECTORY_MAX_POINTS:
+        return points
+    cuts = set(resets)
+    keep = {0, len(points) - 1}
+    for i, (t, _) in enumerate(points):
+        if t in cuts:
+            keep.update((max(0, i - 1), i))
+    if len(keep) >= TRAJECTORY_MAX_POINTS - 1:
+        return downsample([points[i] for i in sorted(keep)], TRAJECTORY_MAX_POINTS)
+    others = [i for i in range(len(points)) if i not in keep]
+    keep.update(downsample(others, TRAJECTORY_MAX_POINTS - len(keep)))
+    return [points[i] for i in sorted(keep)]
+
+
+def provider_trajectory(conn, scope, window, now):
+    start, end = window["window_start"], window["resets_at"]
+    if start is None or end is None:
+        return {"start": start, "end": end, "resets": [], "points": []}
+    key = scope, window["provider"], window["key"]
+    # The display end is minute-floored. A sample in that minute can still
+    # precede the actual expiry. The writer checks the raw reset time.
+    until = min(now, window["observed_at"])
+    rows = [r for r in history_rows(conn, key, start, until)
+            if _floor(r["fetched_epoch"]) <= end and (r["resets_at_epoch"] is None
+                                                    or _floor(r["resets_at_epoch"]) > start)]
+    # A grant can replace the entire window. Its preceding poll helps detect
+    # the reset, but is not a chart point. Exclude a natural expiry in the gap.
+    previous = previous_reading(conn, key, rows[0]["fetched_epoch"]) if rows else None
+    active = previous and (previous["resets_at_epoch"] or 0) > rows[0]["fetched_epoch"]
+    events = detect_resets([previous, *rows] if active else rows)
+    resets = [e["at_epoch"] for e in floor_reset_events(events)]
+    return {"start": start, "end": end, "resets": resets,
+            "points": _sample_provider_points(rows, resets)}
+
 
 def five_hour_resets(conn, start, end, source):
     """5 h window boundaries (natural expiries and grants) in (start, end]."""
@@ -197,4 +235,12 @@ def window_history(conn, scope, bucket, now=None):
             "usd_per_point": (usd / used if usd > 0 and used >= MIN_PCT_FOR_RATE
                               else None),
         })
-    return {"windows": out}
+    result = {"windows": out}
+    if bucket == "seven_day":
+        # Imported streams remain selectable after the live snapshot expires.
+        streams = conn.execute(
+            "SELECT provider, bucket FROM provider_limit_readings WHERE scope=? "
+            "UNION SELECT provider, bucket FROM provider_limit_days WHERE scope=? "
+            "ORDER BY provider, bucket", (scope, scope)).fetchall()
+        result["provider_streams"] = [dict(row) for row in streams]
+    return result
