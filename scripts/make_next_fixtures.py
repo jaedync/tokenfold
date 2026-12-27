@@ -384,15 +384,16 @@ def window_history_payload():
 
 def provider_history_payload():
     reset = at(10, 12)
-    series = [{"fetched_epoch": at(10, day), "utilization": pct,
+    series = [{"fetched_epoch": reset + offset, "utilization": pct,
                "resets_at_epoch": at(10, 16)}
-              for day, pct in [(9, 12), (11, 90), (12, 0), (14, 25)]]
+              for offset, pct in [(-3 * H, 83), (-2 * H, 90), (0, 0), (H, 5)]]
+    series[2]["gap_before"] = True
     return {"scope": "personal", "provider": "codex", "bucket": "secondary", "hours": 720,
-            "series": series,
-            "resets": [{"bucket": "secondary", "at_epoch": reset, "utilization_before": 90,
+            "early_only": False, "series": series,
+            "resets": [{"bucket": "secondary", "at_epoch": reset, "early": True, "utilization_before": 90,
                         "utilization_after": 0, "resets_at_epoch_before": at(10, 16),
                         "resets_at_epoch_after": at(10, 16)}],
-            "summary": {"count": 4, "reset_count": 1, "peak_pct": 90, "latest_pct": 25}}
+            "summary": {"count": 4, "reset_count": 1, "peak_pct": 90, "latest_pct": 5}}
 
 
 def main():

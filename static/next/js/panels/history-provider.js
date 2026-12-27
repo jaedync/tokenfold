@@ -29,16 +29,23 @@ export function providerOptions(pick, s) {
   return current;
 }
 
-function chart({ series, resets }) {
+function chart({ series, resets, early_only: earlyOnly }) {
   const first = series[0].fetched_epoch, last = series.at(-1).fetched_epoch;
   if (first === last) return h('p', null, stamp(first));
   const x = (t) => 1000 * (t - first) / (last - first);
-  const points = series.map((r) => `${x(r.fetched_epoch).toFixed(2)},${100 - r.utilization}`).join(' ');
+  // Only the server can distinguish an outage from a sampling interval.
+  const segments = [[]];
+  for (const r of series) {
+    if (r.gap_before) segments.push([]);
+    segments.at(-1).push(`${x(r.fetched_epoch).toFixed(2)},${100 - r.utilization}`);
+  }
+  const label = earlyOnly ? 'Early resets' : 'Resets';
   return h('div', null,
     h('div', { class: 'ph-axis' }, '100%'),
     svg('svg', { class: 'ph-plot', viewBox: '0 0 1000 100', preserveAspectRatio: 'none',
-      role: 'img', 'aria-label': `Usage from ${stamp(first)} to ${stamp(last)}. Resets: ${resets.length}.` },
-    svg('polyline', { points }), resets.map((e) => svg('line', {
+      role: 'img', 'aria-label': `Usage from ${stamp(first)} to ${stamp(last)}. ${label}: ${resets.length}.` },
+    segments.map((points) => svg('polyline', { points: points.join(' ') })),
+    resets.map((e) => svg('line', {
       class: 'ph-reset', x1: x(e.at_epoch), x2: x(e.at_epoch), y1: 0, y2: 100,
     }))),
     h('div', { class: 'ph-axis' }, h('span', null, stamp(first)), h('span', null, stamp(last))));
@@ -58,8 +65,9 @@ export function renderProvider(state, body, s, stream) {
   const summary = data.summary;
   patch(body, h('dl', { class: 'wsum' },
     fact('Latest', f.pct(summary.latest_pct, 1)), fact('Peak', f.pct(summary.peak_pct, 1)),
-    fact('Resets', f.int(summary.reset_count))), chart(data),
+    fact(data.early_only ? 'Early resets' : 'Resets', f.int(summary.reset_count))), chart(data),
   data.resets.length ? h('ol', { class: 'ph-events', 'aria-label': 'Resets, newest first' },
-    data.resets.slice().reverse().map((e) => h('li', null, stamp(e.at_epoch),
+    data.resets.slice().reverse().map((e) => h('li', null,
+      h('span', null, stamp(e.at_epoch), e.early ? ' · Early reset' : ' · Expiry'),
       h('b', null, `${f.pct(e.utilization_before, 1)} to ${f.pct(e.utilization_after, 1)}`)))) : null);
 }

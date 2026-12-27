@@ -66,7 +66,8 @@ class ProviderTrajectoryTest(TempDBTestCase):
         self.poll(*key[1:], self.now, 80, account='work')
         body = self.trajectory(*key[1:])
         minute = self.now // 60 * 60
-        self.assertEqual(body['resets'], [minute - (1101 - 153) * 60, minute])
+        # A forward anchor move while usage rises is not a provider reset.
+        self.assertEqual(body['resets'], [minute])
         points = body['points']
         self.assertLessEqual(len(points), 400)
         self.assertEqual(points[-2:], [[minute - 60, 93], [minute, 2]])

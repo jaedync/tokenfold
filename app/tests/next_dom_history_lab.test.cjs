@@ -51,6 +51,8 @@ const frames = page => page.evaluate(async () => { for (let i = 0; i < 3; i += 1
       await page.waitForSelector('.ph-plot');
       assert.match(await text(page, '.p-history-windows'), /90.0% to 0.0%/);
       assert.equal(await page.locator('.ph-reset').count(), 1);
+      assert.equal(await page.locator('.ph-plot polyline').count(), 2);
+      assert.match(await text(page, '.ph-events'), /Early reset/i);
       assert.equal(await page.locator('.wc').count(), 0);
       assert.equal(await sideways(page), false);
       await pick.tap();

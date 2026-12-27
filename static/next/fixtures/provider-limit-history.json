@@ -3,25 +3,27 @@
  "provider": "codex",
  "bucket": "secondary",
  "hours": 720,
+ "early_only": false,
  "series": [
   {
-   "fetched_epoch": 1791522000.0,
-   "utilization": 12,
+   "fetched_epoch": 1791770400.0,
+   "utilization": 83,
    "resets_at_epoch": 1792126800.0
   },
   {
-   "fetched_epoch": 1791694800.0,
+   "fetched_epoch": 1791774000.0,
    "utilization": 90,
    "resets_at_epoch": 1792126800.0
   },
   {
    "fetched_epoch": 1791781200.0,
    "utilization": 0,
-   "resets_at_epoch": 1792126800.0
+   "resets_at_epoch": 1792126800.0,
+   "gap_before": true
   },
   {
-   "fetched_epoch": 1791954000.0,
-   "utilization": 25,
+   "fetched_epoch": 1791784800.0,
+   "utilization": 5,
    "resets_at_epoch": 1792126800.0
   }
  ],
@@ -29,6 +31,7 @@
   {
    "bucket": "secondary",
    "at_epoch": 1791781200.0,
+   "early": true,
    "utilization_before": 90,
    "utilization_after": 0,
    "resets_at_epoch_before": 1792126800.0,
@@ -39,6 +42,6 @@
   "count": 4,
   "reset_count": 1,
   "peak_pct": 90,
-  "latest_pct": 25
+  "latest_pct": 5
  }
 }

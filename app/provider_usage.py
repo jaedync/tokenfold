@@ -63,19 +63,31 @@ def _load_scopes(conn):
     }
 
 
+def is_five_hour_stream(conn, scope, provider, bucket):
+    # Codex reports slots, not durations in the key. Even an expired snapshot
+    # can tell us the length of the last window for a slot.
+    if bucket == "five_hour":
+        return True
+    snapshot = _load_scopes(conn).get(scope, {}).get(provider) or {}
+    return any(w.get("key") == bucket and w.get("window_seconds") == FIVE_HOUR_S
+               for w in snapshot.get("windows", []) if isinstance(w, dict))
+
+
 def _merge_snapshot(providers, limit, machine, now):
     """Return ``providers`` with one snapshot merged in, newest observation wins."""
     data = limit.model_dump(exclude_none=True)
     provider = data["provider"]
     observed = data.get("observed_at_epoch", now)
-    if not (observed > 0 and -MAX_CLOCK_SKEW_S <= now - observed <= MAX_SNAPSHOT_AGE_S):
+    if observed <= 0 or now - observed > MAX_SNAPSHOT_AGE_S:
         return providers
     previous = providers.get(provider) or {}
-    # A legacy report has a receipt time, not a verified observation time.
-    # It may update the live gauge, but cannot displace a fresh dated report.
-    receipt_only = "observed_at_epoch" not in data
+    # A missing time or a fast clock can supply a gauge, but must not create
+    # a history point, block a later reading or replace a fresh dated report.
+    receipt_only = "observed_at_epoch" not in data or observed > now + MAX_CLOCK_SKEW_S
+    if receipt_only:
+        observed = now
     last = 0 if previous.get("receipt_only") else previous.get("observed_at_epoch", 0)
-    if receipt_only and last and now - last <= MAX_SNAPSHOT_AGE_S:
+    if receipt_only and previous.get("windows") and last and now - last <= MAX_SNAPSHOT_AGE_S:
         return providers
     if observed < last:
         return providers

@@ -98,13 +98,18 @@ In the personal scope, see **All windows** on **Runway** for the Antigravity lim
 ### Provider limit history
 
 On **Runway**, select a long window in **All windows** to see the readings and reset markers.
-On **History**, select a provider in **Limit windows** to see the last 30 days.
+In the personal scope, open **History**. Select a provider in **Limit windows** to see the last 30 days.
+The 5-hour charts show only early resets. A gap of more than one hour breaks the History line.
 
 Tokenfold keeps 400 days of history for each scope, provider, and window key.
 It keeps both ends of a flat period and one reading per 10 minutes during regular polls.
-Reports with an observation time supply the history. Older reporters can update the live gauge with a receipt time.
+Only reports with valid observation times supply the history.
+For a missing time or a clock more than 300 seconds ahead, the live gauge can use the receipt time.
+A fresh dated report takes priority.
 The daily task packs closed UTC days without rounding the readings.
-The API detects resets before it rounds times down to whole minutes.
+A provider reset requires a fall of at least 0.1 percentage point. The server combines events within 20 minutes.
+It checks for early resets before it rounds times down to whole minutes.
+The API uses all readings for the summary and returns up to 400 chart points.
 
 To import personal Antigravity history, use a copy of the log and an explicit SQLite file.
 Run this command from the repository root:

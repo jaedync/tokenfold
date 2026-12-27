@@ -8,9 +8,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from .api import _resolve_scope
 from .auth import require_dashboard_auth
 from .db import read_conn
-from .limit_readings import (HOURS_DEFAULT, HOURS_MAX, _floor_to_minute_or_none,
-                             detect_resets, floor_reset_events)
+from .limit_readings import HOURS_DEFAULT, HOURS_MAX, floor_reset_events
 from .provider_history import history_rows, previous_reading
+from .provider_series import history_series, provider_resets
+from .provider_usage import is_five_hour_stream
 from .providers import ANTIGRAVITY_PROVIDERS, REPORTABLE_SNAPSHOT_PROVIDERS
 
 router = APIRouter()
@@ -34,19 +35,18 @@ def provider_limit_history(provider: str, bucket: str, scope: str | None = None,
     key = effective, provider, bucket
     since = now - hours * 3600
     with read_conn(snapshot=True) as conn:
+        early_only = is_five_hour_stream(conn, *key)
         rows = history_rows(conn, key, since, now)
         previous = previous_reading(conn, key, since) if rows and hours < HOURS_MAX else None
     # Use one earlier poll to detect the first in-range reset, not as a
     # chart point. Respect retention even before the next daily sweep.
     use_previous = previous and previous["fetched_epoch"] >= now - HOURS_MAX * 3600
-    resets = floor_reset_events(detect_resets([previous, *rows] if use_previous else rows))
+    resets = provider_resets([previous, *rows] if use_previous else rows, early_only=early_only)
     return {
         "scope": effective, "provider": provider, "bucket": bucket, "hours": hours,
-        "series": [{"fetched_epoch": _floor_to_minute_or_none(r["fetched_epoch"]),
-                    "utilization": r["utilization"],
-                    "resets_at_epoch": _floor_to_minute_or_none(r["resets_at_epoch"])}
-                   for r in rows],
-        "resets": resets,
+        "early_only": early_only,
+        "series": history_series(rows, resets),
+        "resets": floor_reset_events(resets),
         "summary": {
             "count": len(rows), "reset_count": len(resets),
             "latest_pct": rows[-1]["utilization"] if rows else None,
